@@ -10,10 +10,11 @@ Analysis runs without a model or network access. The `check` command compares a 
 ## Contents
 
 - [Getting started](getting-started.md): install Slop Gate and run an initial audit.
-- [Commands](commands.md): command reference for `init`, `index`, `check`, `scan`, and `history`.
-- [Configuration](configuration.md): policy file format, defaults, and suppressions.
-- [Rules](rules.md): what each rule measures and how to interpret its thresholds.
-- [Results and CI](results-and-ci.md): output formats, exit codes, baseline artifacts, and CI workflow.
+- [Commands](commands.md): command reference for `init`, `index`, `check`, `semantic`, `arch-index`, `scan`, and `history`.
+- [Configuration](configuration.md): policy file format, defaults, opt-in architecture settings, and suppressions.
+- [Rules](rules.md): what each structural, semantic, and layout rule measures.
+- [Semantic architecture](SEMANTIC-ARCHITECTURE.md): native providers (`rust-analyzer`, `tsrs`, `pyrefly`), trust boundaries, and end-to-end architectural workflows.
+- [Results and CI](results-and-ci.md): output formats, exit codes, baseline artifacts, architecture sidecars, and CI workflows.
 
 ## Typical workflow
 
@@ -27,9 +28,13 @@ See [Getting started](getting-started.md) for commands and [Results and CI](resu
 
 ## Scope
 
-Rust has the full rule set. Python and TypeScript support named functions and
-methods for `function-mass` and same-language `near-clone` findings. Calibrate
-their metrics before relying on error severity. Slop Gate complements formatting,
-compiler, lint, and dependency-audit checks. It does not prove semantic
-equivalence or assess security. See [Rules](rules.md) and [Results and CI](results-and-ci.md)
-for measurement details and limits.
+Rust has the full structural rule set. Python and TypeScript support named
+functions and methods for `function-mass` and same-language `near-clone`
+findings. Opt-in semantic architecture rules (`module-cycle-growth`,
+`module-coupling-growth`, `tangle-growth`, `module-depth-erosion`, and
+`encapsulation-erosion`) support Rust, TypeScript/TSX, and Python via external
+native providers; physical layout rules (`wide-directory` and `long-file`)
+require no external provider. Slop Gate complements formatting, compiler, lint,
+and dependency-audit checks. It does not prove semantic equivalence or assess
+security. See [Rules](rules.md), [Semantic architecture](SEMANTIC-ARCHITECTURE.md),
+and [Results and CI](results-and-ci.md) for measurement details and limits.

@@ -97,11 +97,61 @@ Each section contains only `severity` (default `warn`). These rules report addit
 
 The rule reports a finding if any of the three limits is breached. See [Rules](rules.md).
 
+### `architecture` and opt-in architectural rules
+
+All semantic and physical layout rules default to `off`. Omitting them from `.slop-gate.toml` preserves exact legacy policy fingerprints.
+
+```toml
+[architecture]
+projection = "knowledge"      # knowledge | runtime
+exclude_tests = true
+exclude_generated = true
+most_in_mind = 7
+incomplete_warning = "report" # report | fail
+
+[rules.module_cycle_growth]
+severity = "off"              # off | warn | error
+max_new_mutual_pairs = 0
+max_new_internal_edges = 0
+
+[rules.module_coupling_growth]
+severity = "off"
+max_new_edges_per_module = 3
+max_outgoing = 12
+
+[rules.tangle_growth]
+severity = "off"
+max_new_mutual_pairs = 0
+mass_growth_limit = 0.08
+ratio_growth_limit = 0.08
+
+[rules.module_depth_erosion]
+severity = "off"
+max_interface_growth = 0.20
+min_new_operations = 2
+max_depth_decline = 0.15
+
+[rules.encapsulation_erosion]
+severity = "off"
+max_new_external_writers = 0
+max_new_reach_relationships = 0
+
+[rules.wide_directory]
+severity = "off"
+max_children = 15
+
+[rules.long_file]
+severity = "off"
+max_lines = 2000
+```
+
+See [Semantic architecture](SEMANTIC-ARCHITECTURE.md) for provider setup and exit behavior.
+
 ## Suppressions
 
 Suppressions are exact policy exceptions. Each entry requires:
 
-- `rule`: one of `function-mass`, `near-clone`, `lint-suppression-growth`, `unsafe-surface-growth`, `dependency-surface-growth`, or `structural-erosion`.
+- `rule`: one of `function-mass`, `near-clone`, `lint-suppression-growth`, `unsafe-surface-growth`, `dependency-surface-growth`, `structural-erosion`, `module-cycle-growth`, `module-coupling-growth`, `tangle-growth`, `module-depth-erosion`, `encapsulation-erosion`, `wide-directory`, or `long-file`.
 - `path`: repository-relative path.
 - `reason`: non-empty explanation.
 - `line`: optional positive source line. If omitted, the rule is suppressed for that path.
