@@ -8,6 +8,7 @@ pub mod facts;
 pub mod graph;
 pub mod identity;
 pub mod index;
+pub mod rules;
 
 #[cfg(test)]
 mod tests;
@@ -26,6 +27,9 @@ pub use graph::{
 };
 pub use identity::{RenameMap, compute_snapshot_fingerprint};
 pub use index::{
-    ARCHITECTURE_ANALYZER_FINGERPRINT, ARCHITECTURE_INDEX_SCHEMA_VERSION, ArchitectureIndex,
-    ArchitectureLimits, ArchitectureReport, build_architecture_index, evaluate_architecture,
+    ARCHITECTURE_ANALYZER_FINGERPRINT, ARCHITECTURE_INDEX_SCHEMA_VERSION, ArchitectureExit,
+    ArchitectureIndex, ArchitectureLimits, ArchitectureReport, build_architecture_index,
+    decide_architecture_exit, evaluate_architecture, evaluate_layout, scan_architecture,
+    scan_layout,
 };
+pub use rules::{ArchSeverity, ArchitectureFinding, EvidenceLocation};

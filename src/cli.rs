@@ -6,18 +6,30 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
 
 use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::analysis::{ContributorLocation, IndexArtifact};
+use crate::api::{ChangeManifest, ResourceLimits, build_index, parse_policy};
+use crate::architecture::{
+    ArchSeverity, ArchitectureExit, ArchitectureFinding, ArchitectureIndex, ArchitectureLimits,
+    ContextId, Digest, Language, ProjectId, SemanticFactBundle, build_architecture_index,
+    decide_architecture_exit, evaluate_architecture, evaluate_layout,
+};
 use crate::config::GateConfig;
 use crate::error::{Error, Result};
 use crate::gate::{
-    bind_policy, build_artifact, build_working_tree_artifact, check_mass, limit_scan_report,
-    render_human, scan_clones, summarize_revision_with_cutoffs,
+    Finding, Location, Severity, bind_policy, build_artifact, build_working_tree_artifact,
+    check_mass, limit_scan_report, render_human, scan_clones, summarize_revision_with_cutoffs,
 };
 use crate::git::GitRepository;
 use crate::sarif;
+use crate::semantic::{
+    ExecutionTrustMode, HostLimits, PyreflyConfig, PyreflyScipProvider, RustAnalyzerConfig,
+    RustAnalyzerScipProvider, ScipImportLimits, ScipProvenanceEnvelope, SemanticProvider,
+    SemanticRequest, TsrsConfig, TsrsProvider, import_scip_bytes,
+};
 
 /// Parses arguments and executes the `slop-gate` command-line interface.
 ///
@@ -34,8 +46,26 @@ pub fn main() -> ExitCode {
             base,
             head,
             index,
+            architecture_index,
+            semantic_facts,
+            policy,
             format,
-        } => run_check(&base, &head, &index, format),
+        } => run_check(
+            &base,
+            &head,
+            &index,
+            architecture_index.as_deref(),
+            &semantic_facts,
+            policy.as_deref(),
+            format,
+        ),
+        Command::Semantic { action } => run_semantic(action),
+        Command::ArchIndex {
+            ref_name,
+            facts,
+            policy,
+            output,
+        } => run_arch_index(&ref_name, &facts, policy.as_deref(), &output),
         Command::Scan {
             ref_name,
             working_tree,
@@ -97,7 +127,7 @@ enum Command {
         #[arg(long)]
         output: PathBuf,
     },
-    /// Evaluate changed functions against a baseline artifact.
+    /// Evaluate changed functions and optional architectural deltas against a baseline.
     Check {
         /// Git base revision represented by the artifact.
         #[arg(long)]
@@ -108,9 +138,39 @@ enum Command {
         /// Versioned JSON artifact built for `--base`.
         #[arg(long)]
         index: PathBuf,
+        /// Optional trusted baseline architecture sidecar built for `--base`.
+        #[arg(long)]
+        architecture_index: Option<PathBuf>,
+        /// Optional candidate semantic fact bundle(s) for `--head`.
+        #[arg(long, value_name = "PATH", action = clap::ArgAction::Append)]
+        semantic_facts: Vec<PathBuf>,
+        /// Optional explicit trusted policy file overriding `.slop-gate.toml`.
+        #[arg(long)]
+        policy: Option<PathBuf>,
         /// Report encoding written to stdout.
         #[arg(long, value_enum, default_value_t = OutputFormat::Human)]
         format: OutputFormat,
+    },
+    /// Collect or import canonical semantic fact bundles.
+    Semantic {
+        /// Semantic collection or import action.
+        #[command(subcommand)]
+        action: SemanticCommand,
+    },
+    /// Build a versioned architecture sidecar index from semantic fact bundles.
+    ArchIndex {
+        /// Git revision to index.
+        #[arg(long = "ref")]
+        ref_name: String,
+        /// Canonical semantic fact bundle JSON file(s) produced for `--ref`.
+        #[arg(long, value_name = "PATH", action = clap::ArgAction::Append)]
+        facts: Vec<PathBuf>,
+        /// Optional explicit trusted policy file; defaults to `.slop-gate.toml` at `--ref`.
+        #[arg(long)]
+        policy: Option<PathBuf>,
+        /// Destination for the versioned architecture sidecar JSON.
+        #[arg(long)]
+        output: PathBuf,
     },
     /// Audit one revision for structural near-clones.
     Scan {
@@ -214,6 +274,79 @@ top_contributors = 3
 # line = 42
 # reason = "Protocol compatibility requires this implementation."
 "#;
+
+/// Semantic fact collection and SCIP import subcommands.
+#[derive(Debug, Subcommand)]
+enum SemanticCommand {
+    /// Export canonical semantic facts for a Git revision using an explicit native provider.
+    Export {
+        /// Git revision to capture and analyze.
+        #[arg(long = "ref")]
+        ref_name: String,
+        /// Native semantic provider to invoke.
+        #[arg(long, value_enum)]
+        provider: CliProvider,
+        /// Trusted path to the pinned provider executable.
+        #[arg(long)]
+        executable: PathBuf,
+        /// Pinned provider version label recorded in provenance.
+        #[arg(long, default_value = "pinned")]
+        provider_version: String,
+        /// Logical project identifier.
+        #[arg(long, default_value = "default")]
+        project: String,
+        /// Build/toolchain context identifier.
+        #[arg(long, default_value = "default")]
+        context: String,
+        /// Attest that this process runs inside an isolated no-network/no-secret sandbox.
+        #[arg(long)]
+        isolated_sandbox: bool,
+        /// Python version passed to Pyrefly (`--python-version`).
+        #[arg(long, default_value = "3.12")]
+        python_version: String,
+        /// Python platform passed to Pyrefly (`--python-platform`).
+        #[arg(long, default_value = "linux")]
+        python_platform: String,
+        /// Destination path for the canonical `SemanticFactBundle` JSON.
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Import a pre-generated SCIP file bound to an immutable Git revision.
+    ImportScip {
+        /// Git revision the SCIP file was generated from.
+        #[arg(long = "ref")]
+        ref_name: String,
+        /// Path to the raw `.scip` Protobuf file.
+        #[arg(long)]
+        scip: PathBuf,
+        /// Target language of the SCIP index.
+        #[arg(long, value_enum)]
+        language: CliLanguage,
+        /// Logical project identifier.
+        #[arg(long, default_value = "default")]
+        project: String,
+        /// Build/toolchain context identifier.
+        #[arg(long, default_value = "default")]
+        context: String,
+        /// Destination path for the canonical `SemanticFactBundle` JSON.
+        #[arg(long)]
+        output: PathBuf,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliProvider {
+    RustAnalyzer,
+    Pyrefly,
+    Tsrs,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliLanguage {
+    Rust,
+    Python,
+    Typescript,
+}
 
 /// Report encoding for completed gate commands.
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -333,16 +466,39 @@ fn write_init_message(path: &std::path::Path) -> Result<()> {
     })
 }
 
-/// Loads an artifact, evaluates function mass, and renders the report.
-fn run_check(base: &str, head: &str, index: &PathBuf, format: OutputFormat) -> ExitCode {
-    let result: Result<crate::gate::CheckReport> = (|| {
+/// Loads an artifact, evaluates function mass and optional architecture deltas, and renders the report.
+fn run_check(
+    base: &str,
+    head: &str,
+    index: &PathBuf,
+    architecture_index: Option<&std::path::Path>,
+    semantic_facts: &[PathBuf],
+    explicit_policy: Option<&std::path::Path>,
+    format: OutputFormat,
+) -> ExitCode {
+    let result: Result<(crate::gate::CheckReport, Option<ArchitectureExit>)> = (|| {
         let current_dir = std::env::current_dir().map_err(|source| Error::Io {
             operation: "determine current directory",
             path: PathBuf::from("."),
             source,
         })?;
         let repository = GitRepository::open(&current_dir)?;
-        let config = GateConfig::load(repository.root())?;
+
+        let arch_requested =
+            architecture_index.is_some() || !semantic_facts.is_empty() || explicit_policy.is_some();
+
+        // In architecture mode, policy MUST come from --policy or the resolved base commit,
+        // never from an untrusted candidate working tree (Section 2 & 12).
+        let (policy_bytes, config) = if arch_requested {
+            let bytes = load_trusted_policy_bytes(&repository, base, explicit_policy)?;
+            let parsed = parse_policy(&bytes)?;
+            let cfg = parsed.config().clone();
+            (Some(bytes), cfg)
+        } else {
+            let cfg = GateConfig::load(repository.root())?;
+            (None, cfg)
+        };
+
         let raw = std::fs::read(index).map_err(|source| Error::Io {
             operation: "read artifact",
             path: index.clone(),
@@ -352,10 +508,98 @@ fn run_check(base: &str, head: &str, index: &PathBuf, format: OutputFormat) -> E
             &raw,
             &crate::analysis::analyzer_fingerprint_with_policy(&config.fingerprint()?),
         )?;
-        check_mass(&repository, base, head, &artifact, &config)
+        let mut report = check_mass(&repository, base, head, &artifact, &config)?;
+
+        let mut arch_exit = None;
+        if arch_requested || config.has_any_architecture_rule() {
+            let trusted_bytes = match policy_bytes {
+                Some(b) => b,
+                None => load_trusted_policy_bytes(&repository, base, explicit_policy)?,
+            };
+            let trusted_policy = parse_policy(&trusted_bytes)?;
+            let trusted_cfg = trusted_policy.config();
+
+            let base_snap = repository.capture_full_snapshot(base)?;
+            let head_snap = repository.capture_full_snapshot(head)?;
+
+            // Physical layout rules require no semantic provider.
+            for finding in evaluate_layout(&base_snap, &head_snap, &trusted_policy) {
+                report.findings.push(arch_finding_to_gate_finding(finding));
+            }
+
+            if trusted_cfg.has_any_semantic_rule()
+                || architecture_index.is_some()
+                || !semantic_facts.is_empty()
+            {
+                let Some(arch_idx_path) = architecture_index else {
+                    return Err(Error::invalid(
+                        "architecture check",
+                        "semantic architecture rules are enabled, but --architecture-index was not supplied",
+                    ));
+                };
+                if semantic_facts.is_empty() {
+                    return Err(Error::invalid(
+                        "architecture check",
+                        "semantic architecture rules are enabled, but --semantic-facts was not supplied for --head",
+                    ));
+                }
+
+                let limits = ArchitectureLimits::default();
+                let cancelled = AtomicBool::new(false);
+                let arch_bytes = std::fs::read(arch_idx_path).map_err(|source| Error::Io {
+                    operation: "read architecture index",
+                    path: arch_idx_path.to_path_buf(),
+                    source,
+                })?;
+                let base_arch =
+                    ArchitectureIndex::from_json(&arch_bytes, &trusted_policy, &limits)?;
+
+                let mut head_bundles = Vec::with_capacity(semantic_facts.len());
+                for fact_path in semantic_facts {
+                    let raw_facts = std::fs::read(fact_path).map_err(|source| Error::Io {
+                        operation: "read semantic facts",
+                        path: fact_path.clone(),
+                        source,
+                    })?;
+                    let bundle: SemanticFactBundle = serde_json::from_slice(&raw_facts)
+                        .map_err(|e| Error::invalid("semantic facts JSON", e))?;
+                    head_bundles.push(bundle);
+                }
+
+                let head_structural = build_index(
+                    &head_snap,
+                    &trusted_policy,
+                    &cancelled,
+                    ResourceLimits::default(),
+                )?;
+                let head_arch = build_architecture_index(
+                    &head_snap,
+                    &head_structural,
+                    &trusted_policy,
+                    &head_bundles,
+                    &cancelled,
+                    &limits,
+                )?;
+
+                let arch_report = evaluate_architecture(
+                    &base_arch,
+                    &head_arch,
+                    &ChangeManifest::default(),
+                    &trusted_policy,
+                    &cancelled,
+                    &limits,
+                )?;
+                arch_exit = Some(decide_architecture_exit(&arch_report, &trusted_policy));
+                for finding in arch_report.findings {
+                    report.findings.push(arch_finding_to_gate_finding(finding));
+                }
+            }
+        }
+
+        Ok((report, arch_exit))
     })();
-    let report = match result {
-        Ok(report) => report,
+    let (report, arch_exit) = match result {
+        Ok(pair) => pair,
         Err(error) => {
             write_error("check", &error);
             return ExitCode::from(2);
@@ -365,10 +609,251 @@ fn run_check(base: &str, head: &str, index: &PathBuf, format: OutputFormat) -> E
         write_error("check", &error);
         return ExitCode::from(2);
     }
-    if report.has_errors() {
+    if arch_exit == Some(ArchitectureExit::IncompleteFailure) {
+        return ExitCode::from(2);
+    }
+    if report.has_errors() || arch_exit == Some(ArchitectureExit::ErrorFindings) {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+fn run_semantic(action: SemanticCommand) -> ExitCode {
+    let result: Result<()> = (|| {
+        let current_dir = std::env::current_dir().map_err(|source| Error::Io {
+            operation: "determine current directory",
+            path: PathBuf::from("."),
+            source,
+        })?;
+        let repository = GitRepository::open(&current_dir)?;
+        let cancelled = AtomicBool::new(false);
+
+        match action {
+            SemanticCommand::ImportScip {
+                ref_name,
+                scip,
+                language,
+                project,
+                context,
+                output,
+            } => {
+                let snapshot = repository.capture_full_snapshot(&ref_name)?;
+                let scip_bytes = std::fs::read(&scip).map_err(|source| Error::Io {
+                    operation: "read SCIP file",
+                    path: scip,
+                    source,
+                })?;
+                let lang = match language {
+                    CliLanguage::Rust => Language::Rust,
+                    CliLanguage::Python => Language::Python,
+                    CliLanguage::Typescript => Language::TypeScript,
+                };
+                let envelope = ScipProvenanceEnvelope {
+                    language: lang,
+                    project: ProjectId(project),
+                    context: ContextId(context.clone()),
+                    context_fingerprint: Digest::of_bytes(
+                        format!("import-scip:{}:{context}", lang.as_str()).as_bytes(),
+                    ),
+                    provider_name: None,
+                    provider_version: None,
+                    provider_build_digest: None,
+                };
+                let bundle = import_scip_bytes(
+                    &scip_bytes,
+                    &snapshot,
+                    &envelope,
+                    &ScipImportLimits::default(),
+                )?;
+                let json = serde_json::to_vec_pretty(&bundle)
+                    .map_err(|e| Error::Persistence(e.to_string()))?;
+                write_atomic(&output, &json)
+            }
+            SemanticCommand::Export {
+                ref_name,
+                provider,
+                executable,
+                provider_version,
+                project,
+                context,
+                isolated_sandbox,
+                python_version,
+                python_platform,
+                output,
+            } => {
+                let snapshot = repository.capture_full_snapshot(&ref_name)?;
+                let trust_mode = if isolated_sandbox {
+                    ExecutionTrustMode::IsolatedSandbox
+                } else {
+                    ExecutionTrustMode::Restricted
+                };
+                let req = SemanticRequest {
+                    snapshot,
+                    project: ProjectId(project),
+                    context: ContextId(context),
+                    trust_mode,
+                    limits: HostLimits::default(),
+                };
+                let bundle = match provider {
+                    CliProvider::RustAnalyzer => {
+                        RustAnalyzerScipProvider::new(RustAnalyzerConfig {
+                            executable,
+                            version: provider_version,
+                            build_digest: None,
+                            num_threads: None,
+                            scip_limits: ScipImportLimits::default(),
+                        })
+                        .collect(&req, &cancelled)?
+                    }
+                    CliProvider::Pyrefly => PyreflyScipProvider::new(PyreflyConfig {
+                        executable,
+                        version: provider_version,
+                        build_digest: None,
+                        python_version,
+                        python_platform,
+                        site_packages_paths: vec![],
+                        threads: None,
+                        scip_limits: ScipImportLimits::default(),
+                    })
+                    .collect(&req, &cancelled)?,
+                    CliProvider::Tsrs => TsrsProvider::new(TsrsConfig {
+                        executable,
+                        version: provider_version,
+                        build_digest: None,
+                        tsconfig_paths: vec![],
+                    })
+                    .collect(&req, &cancelled)?,
+                };
+                let json = serde_json::to_vec_pretty(&bundle)
+                    .map_err(|e| Error::Persistence(e.to_string()))?;
+                write_atomic(&output, &json)
+            }
+        }
+    })();
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            write_error("semantic", &error);
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run_arch_index(
+    ref_name: &str,
+    facts: &[PathBuf],
+    explicit_policy: Option<&std::path::Path>,
+    output: &std::path::Path,
+) -> ExitCode {
+    let result: Result<()> = (|| {
+        let current_dir = std::env::current_dir().map_err(|source| Error::Io {
+            operation: "determine current directory",
+            path: PathBuf::from("."),
+            source,
+        })?;
+        let repository = GitRepository::open(&current_dir)?;
+        let snapshot = repository.capture_full_snapshot(ref_name)?;
+        let policy_bytes = load_trusted_policy_bytes(&repository, ref_name, explicit_policy)?;
+        let policy = parse_policy(&policy_bytes)?;
+
+        let mut bundles = Vec::with_capacity(facts.len());
+        for path in facts {
+            let raw = std::fs::read(path).map_err(|source| Error::Io {
+                operation: "read semantic facts",
+                path: path.clone(),
+                source,
+            })?;
+            let bundle: SemanticFactBundle = serde_json::from_slice(&raw)
+                .map_err(|e| Error::invalid("semantic facts JSON", e))?;
+            bundles.push(bundle);
+        }
+
+        let cancelled = AtomicBool::new(false);
+        let structural = build_index(&snapshot, &policy, &cancelled, ResourceLimits::default())?;
+        let arch_index = build_architecture_index(
+            &snapshot,
+            &structural,
+            &policy,
+            &bundles,
+            &cancelled,
+            &ArchitectureLimits::default(),
+        )?;
+        let json = arch_index.to_json()?;
+        write_atomic(output, &json)
+    })();
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            write_error("arch-index", &error);
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn load_trusted_policy_bytes(
+    repository: &GitRepository,
+    revision: &str,
+    explicit_policy: Option<&std::path::Path>,
+) -> Result<Vec<u8>> {
+    if let Some(path) = explicit_policy {
+        return std::fs::read(path).map_err(|source| Error::Io {
+            operation: "read trusted policy",
+            path: path.to_path_buf(),
+            source,
+        });
+    }
+    Ok(repository
+        .read_optional_blob_bytes(revision, ".slop-gate.toml")?
+        .unwrap_or_default())
+}
+
+fn write_atomic(output: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = output.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|source| Error::Io {
+            operation: "create output directory",
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
+    let tmp = output.with_extension(format!("tmp.{}", std::process::id()));
+    std::fs::write(&tmp, bytes).map_err(|source| Error::Io {
+        operation: "write temporary output",
+        path: tmp.clone(),
+        source,
+    })?;
+    std::fs::rename(&tmp, output).map_err(|source| Error::Io {
+        operation: "commit atomic output",
+        path: output.to_path_buf(),
+        source,
+    })
+}
+
+fn arch_finding_to_gate_finding(f: ArchitectureFinding) -> Finding {
+    let base_location = f.related_locations.first().map(|loc| Location {
+        path: loc.path.clone(),
+        line: loc.line,
+    });
+    Finding {
+        rule_id: f.rule_id,
+        severity: match f.severity {
+            ArchSeverity::Warning => Severity::Warning,
+            ArchSeverity::Error => Severity::Error,
+        },
+        message: f.message,
+        location: Location {
+            path: f.path,
+            line: f.line,
+        },
+        base_location,
+        base_mass: None,
+        head_mass: None,
+        delta: None,
+        threshold: None,
+        similarity: None,
+        properties: f.properties,
     }
 }
 
@@ -660,7 +1145,18 @@ mod tests {
             .get_subcommands()
             .map(|subcommand| subcommand.get_name())
             .collect();
-        assert_eq!(names, ["init", "index", "check", "scan", "history"]);
+        assert_eq!(
+            names,
+            [
+                "init",
+                "index",
+                "check",
+                "semantic",
+                "arch-index",
+                "scan",
+                "history"
+            ]
+        );
     }
 
     #[test]

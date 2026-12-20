@@ -18,6 +18,13 @@ use crate::architecture::graph::{
     project_sibling_module_graphs,
 };
 use crate::architecture::identity::{RenameMap, compute_snapshot_fingerprint};
+use crate::architecture::rules::{
+    ArchSeverity, ArchitectureFinding,
+    coupling::{evaluate_module_coupling_growth, scan_module_coupling},
+    cycles::{evaluate_module_cycle_growth, scan_module_cycles},
+    layout::{evaluate_layout_rules, scan_layout_rules},
+};
+use crate::config::{ArchitectureProjection, IncompleteWarningMode, RuleSeverity};
 use crate::error::{AppError, AppResult};
 
 /// Supported schema version for [`ArchitectureIndex`].
@@ -167,7 +174,7 @@ impl ArchitectureIndex {
     }
 }
 
-/// Pure differential architectural evaluation report.
+/// Pure differential or absolute architectural evaluation report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArchitectureReport {
     /// Report schema version.
@@ -182,8 +189,48 @@ pub struct ArchitectureReport {
     pub projection: ModuleProjectionKind,
     /// Per-context differential graph results.
     pub context_diffs: Vec<GraphDiff>,
+    /// Typed architectural findings after policy suppression filtering.
+    pub findings: Vec<ArchitectureFinding>,
     /// Overall completeness status across base and head.
     pub completeness: Completeness,
+}
+
+/// Process exit decision for an architecture-enabled gate (Section 11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArchitectureExit {
+    /// Complete with no error-severity findings (exit 0).
+    Pass,
+    /// Complete with one or more error-severity findings (exit 1).
+    ErrorFindings,
+    /// Incomplete required coverage for an error rule or fail-on-incomplete policy (exit 2).
+    IncompleteFailure,
+}
+
+/// Determines the Section 11 exit decision for an [`ArchitectureReport`] under `policy`.
+pub fn decide_architecture_exit(report: &ArchitectureReport, policy: &Policy) -> ArchitectureExit {
+    let cfg = policy.config();
+    let arch_cfg = cfg.architecture_settings();
+
+    if !report.completeness.complete {
+        let any_error_semantic_rule = cfg.rules.module_cycle_growth.severity == RuleSeverity::Error
+            || cfg.rules.module_coupling_growth.severity == RuleSeverity::Error
+            || cfg.rules.tangle_growth.severity == RuleSeverity::Error
+            || cfg.rules.module_depth_erosion.severity == RuleSeverity::Error
+            || cfg.rules.encapsulation_erosion.severity == RuleSeverity::Error;
+        if any_error_semantic_rule || arch_cfg.incomplete_warning == IncompleteWarningMode::Fail {
+            return ArchitectureExit::IncompleteFailure;
+        }
+    }
+
+    if report
+        .findings
+        .iter()
+        .any(|f| f.severity == ArchSeverity::Error)
+    {
+        return ArchitectureExit::ErrorFindings;
+    }
+
+    ArchitectureExit::Pass
 }
 
 /// Builds a canonical, validated [`ArchitectureIndex`] purely from caller-owned inputs.
@@ -422,23 +469,28 @@ pub fn evaluate_architecture(
     }
 
     let renames = RenameMap::from_change_manifest(manifest)?;
-    let projection = ModuleProjectionKind::Knowledge;
+    let cfg = policy.config();
+    let arch_cfg = cfg.architecture_settings();
+    let projection = match arch_cfg.projection {
+        ArchitectureProjection::Knowledge => ModuleProjectionKind::Knowledge,
+        ArchitectureProjection::Runtime => ModuleProjectionKind::Runtime,
+    };
 
     let base_graphs = project_sibling_module_graphs(
         &base.modules,
         &base.declarations,
         &base.references,
         projection,
-        true,
-        true,
+        arch_cfg.exclude_tests,
+        arch_cfg.exclude_generated,
     );
     let head_graphs = project_sibling_module_graphs(
         &head.modules,
         &head.declarations,
         &head.references,
         projection,
-        true,
-        true,
+        arch_cfg.exclude_tests,
+        arch_cfg.exclude_generated,
     );
 
     let all_contexts: BTreeSet<ContextId> = base_graphs
@@ -448,6 +500,7 @@ pub fn evaluate_architecture(
         .collect();
 
     let mut context_diffs = Vec::new();
+    let mut findings = Vec::new();
     for ctx in all_contexts {
         check_cancelled(cancelled)?;
         let empty_base = crate::architecture::graph::DirectedGraph::new(ctx.clone());
@@ -471,8 +524,36 @@ pub fn evaluate_architecture(
             Capability::ModuleResolution,
         );
         let diff = compare_graphs(b_graph, h_graph, &renames, &incomplete_base)?;
+
+        findings.extend(evaluate_module_cycle_growth(
+            &diff,
+            h_graph,
+            &head.modules,
+            projection,
+            &cfg.rules.module_cycle_growth,
+            limits.max_witnesses,
+        ));
+        findings.extend(evaluate_module_coupling_growth(
+            &diff,
+            h_graph,
+            &head.modules,
+            projection,
+            &cfg.rules.module_coupling_growth,
+            limits.max_witnesses,
+        ));
+
         context_diffs.push(diff);
     }
+
+    findings.retain(|f| !cfg.is_suppressed(&f.rule_id, &f.path, f.line));
+    findings.sort_by(|a, b| {
+        (&a.rule_id, &a.path, a.line, &a.fingerprint).cmp(&(
+            &b.rule_id,
+            &b.path,
+            b.line,
+            &b.fingerprint,
+        ))
+    });
 
     let mut reasons = base.completeness.reasons.clone();
     reasons.extend(head.completeness.reasons.iter().cloned());
@@ -485,8 +566,135 @@ pub fn evaluate_architecture(
         policy_fingerprint: policy.fingerprint().to_string(),
         projection,
         context_diffs,
+        findings,
         completeness: Completeness { complete, reasons },
     })
+}
+
+/// Evaluates absolute (`scan` mode) architectural rules on a single [`ArchitectureIndex`].
+///
+/// # Errors
+/// Returns an error if `index` does not match `policy` or exceeds graph edge limits.
+pub fn scan_architecture(
+    index: &ArchitectureIndex,
+    policy: &Policy,
+    limits: &ArchitectureLimits,
+) -> AppResult<ArchitectureReport> {
+    if index.policy_fingerprint != policy.fingerprint() {
+        return Err(AppError::IncompatibleBaseline(
+            "architecture index policy fingerprint does not match active policy".to_string(),
+        ));
+    }
+    let cfg = policy.config();
+    let arch_cfg = cfg.architecture_settings();
+    let projection = match arch_cfg.projection {
+        ArchitectureProjection::Knowledge => ModuleProjectionKind::Knowledge,
+        ArchitectureProjection::Runtime => ModuleProjectionKind::Runtime,
+    };
+
+    let graphs = project_sibling_module_graphs(
+        &index.modules,
+        &index.declarations,
+        &index.references,
+        projection,
+        arch_cfg.exclude_tests,
+        arch_cfg.exclude_generated,
+    );
+
+    let mut findings = Vec::new();
+    for graph in graphs.values() {
+        if let Some(max_edges) = limits.max_graph_edges
+            && graph.edge_count() > max_edges
+        {
+            return Err(AppError::BudgetExceeded(format!(
+                "projected graph edge count exceeds max_graph_edges {}",
+                max_edges
+            )));
+        }
+        findings.extend(scan_module_cycles(
+            graph,
+            &index.modules,
+            projection,
+            &cfg.rules.module_cycle_growth,
+            limits.max_witnesses,
+        ));
+        findings.extend(scan_module_coupling(
+            graph,
+            &index.modules,
+            projection,
+            &cfg.rules.module_coupling_growth,
+        ));
+    }
+
+    findings.retain(|f| !cfg.is_suppressed(&f.rule_id, &f.path, f.line));
+    findings.sort_by(|a, b| {
+        (&a.rule_id, &a.path, a.line, &a.fingerprint).cmp(&(
+            &b.rule_id,
+            &b.path,
+            b.line,
+            &b.fingerprint,
+        ))
+    });
+
+    Ok(ArchitectureReport {
+        schema_version: ARCHITECTURE_INDEX_SCHEMA_VERSION,
+        base_snapshot_fingerprint: index.snapshot_fingerprint.clone(),
+        head_snapshot_fingerprint: index.snapshot_fingerprint.clone(),
+        policy_fingerprint: policy.fingerprint().to_string(),
+        projection,
+        context_diffs: Vec::new(),
+        findings,
+        completeness: index.completeness.clone(),
+    })
+}
+
+/// Evaluates physical layout rules (`wide-directory`, `long-file`) differentially without a semantic provider.
+pub fn evaluate_layout(
+    base: &SourceSnapshot,
+    head: &SourceSnapshot,
+    policy: &Policy,
+) -> Vec<ArchitectureFinding> {
+    let cfg = policy.config();
+    let arch_cfg = cfg.architecture_settings();
+    let mut findings = evaluate_layout_rules(
+        base,
+        head,
+        &cfg.rules.wide_directory,
+        &cfg.rules.long_file,
+        arch_cfg.exclude_tests,
+    );
+    findings.retain(|f| !cfg.is_suppressed(&f.rule_id, &f.path, f.line));
+    findings.sort_by(|a, b| {
+        (&a.rule_id, &a.path, a.line, &a.fingerprint).cmp(&(
+            &b.rule_id,
+            &b.path,
+            b.line,
+            &b.fingerprint,
+        ))
+    });
+    findings
+}
+
+/// Evaluates absolute (`scan` mode) physical layout rules without a semantic provider.
+pub fn scan_layout(snapshot: &SourceSnapshot, policy: &Policy) -> Vec<ArchitectureFinding> {
+    let cfg = policy.config();
+    let arch_cfg = cfg.architecture_settings();
+    let mut findings = scan_layout_rules(
+        snapshot,
+        &cfg.rules.wide_directory,
+        &cfg.rules.long_file,
+        arch_cfg.exclude_tests,
+    );
+    findings.retain(|f| !cfg.is_suppressed(&f.rule_id, &f.path, f.line));
+    findings.sort_by(|a, b| {
+        (&a.rule_id, &a.path, a.line, &a.fingerprint).cmp(&(
+            &b.rule_id,
+            &b.path,
+            b.line,
+            &b.fingerprint,
+        ))
+    });
+    findings
 }
 
 fn check_cancelled(cancelled: &AtomicBool) -> AppResult<()> {

@@ -9,14 +9,15 @@ use crate::api::{
     parse_policy,
 };
 use crate::architecture::{
-    ARCHITECTURE_INDEX_SCHEMA_VERSION, ArchitectureIndex, ArchitectureLimits, Capability,
-    ContextId, CoverageCounts, DeclarationId, DeclarationKind, DeclarationRecord, DeltaConfidence,
-    Digest, DirectedGraph, FileIdentity, Language, ModuleId, ModuleProjectionKind, ModuleRecord,
-    Origin, ProjectId, ProviderDescriptor, ReferenceKind, ReferenceRecord, ReferenceTarget,
-    RenameMap, Resolution, SEMANTIC_FACT_SCHEMA_VERSION, ScopeStatus, SemanticCoverage,
-    SemanticFactBundle, SourceSpan, Visibility, build_architecture_index, compare_graphs,
-    compute_snapshot_fingerprint, evaluate_architecture, project_declaration_graphs,
-    project_sibling_module_graphs,
+    ARCHITECTURE_INDEX_SCHEMA_VERSION, ArchSeverity, ArchitectureExit, ArchitectureIndex,
+    ArchitectureLimits, Capability, ContextId, CoverageCounts, DeclarationId, DeclarationKind,
+    DeclarationRecord, DeltaConfidence, Digest, DirectedGraph, FileIdentity, Language, ModuleId,
+    ModuleProjectionKind, ModuleRecord, Origin, ProjectId, ProviderDescriptor, ReferenceKind,
+    ReferenceRecord, ReferenceTarget, RenameMap, Resolution, SEMANTIC_FACT_SCHEMA_VERSION,
+    ScopeStatus, SemanticCoverage, SemanticFactBundle, SourceSpan, Visibility,
+    build_architecture_index, compare_graphs, compute_snapshot_fingerprint,
+    decide_architecture_exit, evaluate_architecture, evaluate_layout, project_declaration_graphs,
+    project_sibling_module_graphs, scan_architecture, scan_layout,
 };
 
 fn ctx() -> ContextId {
@@ -827,4 +828,210 @@ fn pure_api_round_trips_sidecar_and_enforces_determinism_and_tamper_checks() {
     assert!(report.completeness.complete);
     assert_eq!(report.context_diffs.len(), 1);
     assert!(report.context_diffs[0].cyclic_deltas.is_empty());
+}
+
+#[test]
+fn m01_and_m02_module_coupling_growth_detects_new_and_replaced_edges() {
+    let policy = parse_policy(
+        br#"
+version = 1
+[rules.module_coupling_growth]
+severity = "warn"
+max_new_edges_per_module = 3
+max_outgoing = 5
+"#,
+    )
+    .unwrap();
+
+    // M01: 4 outgoing -> 8 outgoing (4 new, limit 3) => warning
+    let base = graph_from_edges(&[("A", "B1"), ("A", "B2"), ("A", "B3"), ("A", "B4")]);
+    let head = graph_from_edges(&[
+        ("A", "B1"),
+        ("A", "B2"),
+        ("A", "B3"),
+        ("A", "B4"),
+        ("A", "C1"),
+        ("A", "C2"),
+        ("A", "C3"),
+        ("A", "C4"),
+    ]);
+    let diff = compare_graphs(&base, &head, &empty_renames(), &no_incomplete()).unwrap();
+    let findings = crate::architecture::rules::coupling::evaluate_module_coupling_growth(
+        &diff,
+        &head,
+        &[],
+        ModuleProjectionKind::Knowledge,
+        &policy.config().rules.module_coupling_growth,
+        8,
+    );
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].rule_id, "module-coupling-growth");
+    assert_eq!(findings[0].severity, ArchSeverity::Warning);
+
+    // M02: 4 outgoing -> 4 outgoing, all four replaced => warning despite zero net growth
+    let head_replaced = graph_from_edges(&[("A", "D1"), ("A", "D2"), ("A", "D3"), ("A", "D4")]);
+    let diff_replaced =
+        compare_graphs(&base, &head_replaced, &empty_renames(), &no_incomplete()).unwrap();
+    let findings_replaced = crate::architecture::rules::coupling::evaluate_module_coupling_growth(
+        &diff_replaced,
+        &head_replaced,
+        &[],
+        ModuleProjectionKind::Knowledge,
+        &policy.config().rules.module_coupling_growth,
+        8,
+    );
+    assert_eq!(findings_replaced.len(), 1);
+    assert_eq!(findings_replaced[0].properties["base_outgoing"], "4");
+    assert_eq!(findings_replaced[0].properties["head_outgoing"], "4");
+    assert_eq!(findings_replaced[0].properties["added_outgoing_count"], "4");
+}
+
+#[test]
+fn m15_through_m18_layout_rules_handle_threshold_crossings_and_improvements() {
+    let policy = parse_policy(
+        br#"
+version = 1
+[rules.wide_directory]
+severity = "warn"
+max_children = 15
+
+[rules.long_file]
+severity = "warn"
+max_lines = 2000
+"#,
+    )
+    .unwrap();
+
+    let make_dir_snap = |id: &str, count: usize| SourceSnapshot {
+        id: id.into(),
+        entries: (0..count)
+            .map(|i| SnapshotEntry {
+                path: format!("src/mod_{i:02}.rs"),
+                kind: EntryKind::File,
+                mode: 0o100644,
+                bytes: b"pub fn f() {}\n".to_vec(),
+            })
+            .collect(),
+    };
+
+    // M15: 15 -> 16 triggers wide-directory
+    let s15 = make_dir_snap("s15", 15);
+    let s16 = make_dir_snap("s16", 16);
+    let s17 = make_dir_snap("s17", 17);
+    let f15_16 = evaluate_layout(&s15, &s16, &policy);
+    assert_eq!(f15_16.len(), 1);
+    assert_eq!(f15_16[0].rule_id, "wide-directory");
+    assert_eq!(f15_16[0].path, "src/mod_15.rs");
+
+    // M16: 16 -> 17 worsens; 16 -> 16 unchanged
+    assert_eq!(evaluate_layout(&s16, &s17, &policy).len(), 1);
+    assert!(evaluate_layout(&s16, &s16, &policy).is_empty());
+
+    // M17 & M18: 2000 -> 2001 triggers long-file; 2100 -> 2050 is improvement (no check finding, scan still flags)
+    let make_file_snap = |id: &str, lines: usize| SourceSnapshot {
+        id: id.into(),
+        entries: vec![SnapshotEntry {
+            path: "src/big.rs".into(),
+            kind: EntryKind::File,
+            mode: 0o100644,
+            bytes: "let x = 1;\n".repeat(lines).into_bytes(),
+        }],
+    };
+    let f2000 = make_file_snap("f2000", 2000);
+    let f2001 = make_file_snap("f2001", 2001);
+    let f2050 = make_file_snap("f2050", 2050);
+    let f2100 = make_file_snap("f2100", 2100);
+
+    let res_cross = evaluate_layout(&f2000, &f2001, &policy);
+    assert_eq!(res_cross.len(), 1);
+    assert_eq!(res_cross[0].rule_id, "long-file");
+
+    assert!(evaluate_layout(&f2100, &f2050, &policy).is_empty());
+    let scan_res = scan_layout(&f2050, &policy);
+    assert_eq!(scan_res.len(), 1);
+    assert_eq!(scan_res[0].rule_id, "long-file");
+}
+
+#[test]
+fn section_11_exit_decisions_and_scan_architecture_work_end_to_end() {
+    let policy_err = parse_policy(
+        br#"
+version = 1
+[rules.module_cycle_growth]
+severity = "error"
+"#,
+    )
+    .unwrap();
+    let policy_warn_report = parse_policy(
+        br#"
+version = 1
+[architecture]
+incomplete_warning = "report"
+[rules.module_cycle_growth]
+severity = "warn"
+"#,
+    )
+    .unwrap();
+    let policy_warn_fail = parse_policy(
+        br#"
+version = 1
+[architecture]
+incomplete_warning = "fail"
+[rules.module_cycle_growth]
+severity = "warn"
+"#,
+    )
+    .unwrap();
+
+    let incomplete_report = crate::architecture::ArchitectureReport {
+        schema_version: ARCHITECTURE_INDEX_SCHEMA_VERSION,
+        base_snapshot_fingerprint: Digest::of_bytes(b"b"),
+        head_snapshot_fingerprint: Digest::of_bytes(b"h"),
+        policy_fingerprint: policy_err.fingerprint().to_string(),
+        projection: ModuleProjectionKind::Knowledge,
+        context_diffs: vec![],
+        findings: vec![],
+        completeness: crate::api::Completeness {
+            complete: false,
+            reasons: vec![crate::api::IncompleteReason::UnsupportedInput(
+                "missing provider".into(),
+            )],
+        },
+    };
+
+    assert_eq!(
+        decide_architecture_exit(&incomplete_report, &policy_err),
+        ArchitectureExit::IncompleteFailure
+    );
+    assert_eq!(
+        decide_architecture_exit(&incomplete_report, &policy_warn_report),
+        ArchitectureExit::Pass
+    );
+    assert_eq!(
+        decide_architecture_exit(&incomplete_report, &policy_warn_fail),
+        ArchitectureExit::IncompleteFailure
+    );
+
+    // Ensure scan_architecture rejects policy mismatch.
+    let empty_idx = ArchitectureIndex {
+        schema_version: ARCHITECTURE_INDEX_SCHEMA_VERSION,
+        snapshot_fingerprint: Digest::of_bytes(b"x"),
+        source_id: "x".into(),
+        policy_fingerprint: "wrong".into(),
+        analyzer_fingerprint: crate::architecture::ARCHITECTURE_ANALYZER_FINGERPRINT.into(),
+        structural_snapshot_id: "x".into(),
+        providers: vec![],
+        context_fingerprints: BTreeMap::new(),
+        files: vec![],
+        modules: vec![],
+        declarations: vec![],
+        references: vec![],
+        coverage: vec![],
+        completeness: crate::api::Completeness {
+            complete: true,
+            reasons: vec![],
+        },
+        content_hash: Digest::of_bytes(b"h"),
+    };
+    assert!(scan_architecture(&empty_idx, &policy_err, &ArchitectureLimits::default()).is_err());
 }

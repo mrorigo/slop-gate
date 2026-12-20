@@ -86,11 +86,13 @@
 - [x] Combine Tree-sitter TS/TSX AST declaration/access extraction with `getSymbolsAtPositions` batch resolution and `getAliasedSymbol` barrel/import-alias following.
 - [x] Verify deterministic mock-API unit test and live standalone `tsrs 7.1.0` integration test (0.10s, zero Node.js, byte-identical `canonical_digest()` across repeated runs).
 
-### P4 — Module Graph Regression Rules — **NEXT**
-- [ ] Implement module hierarchy and runtime/knowledge projections; `module-cycle-growth`, `module-coupling-growth`, `wide-directory`, and `long-file`.
-- [ ] Integrate CLI and snapshot API paths with trusted base policy, sidecar, coverage, and existing renderers.
+### P4 — Module Graph Regression Rules — **COMPLETE**
+- [x] Add opt-in `[architecture]` and `[rules.{module_cycle_growth,module_coupling_growth,tangle_growth,module_depth_erosion,encapsulation_erosion,wide_directory,long_file}]` config (default OFF, preserving exact legacy policy fingerprints) (`src/config.rs`).
+- [x] Implement differential and absolute `module-cycle-growth`, `module-coupling-growth`, `wide-directory`, and `long-file` rules with stable fingerprints and multi-location evidence (`src/architecture/rules/`).
+- [x] Integrate rules, suppressions, and Section 11 exit semantics (`decide_architecture_exit`) into pure API (`evaluate_architecture`, `scan_architecture`, `evaluate_layout`, `scan_layout`) and CLI (`semantic export`, `semantic import-scip`, `arch-index`, and trusted-base-policy `check`).
+- [x] Verify M01–M02, M15–M18, Section 11 exit semantics, and full suite (141/141 pass, `fmt` and `clippy -D warnings` clean).
 
-### P5 — Rich Semantic Facts and Declaration Tangles
+### P5 — Rich Semantic Facts and Declaration Tangles — **NEXT**
 - [ ] Extend providers where SCIP/basic queries lack traits/member/access facts.
 - [ ] Implement declaration-group projection, `tangle-growth`, and unique structural-mass join.
 
@@ -120,4 +122,5 @@
 | 2026-12-20 | P0 | `5207bbe` (baseline) | Verified baseline (115 tests, clippy, fmt, package). Completed P0 spikes for `rust-analyzer 1.99.1`, `tsrs 7.1.0`, `pyrefly 1.5.3` with empirical capability matrix and canary findings. |
 | 2026-12-20 | P1 | `20de0a7` | Implemented `src/architecture/` (`facts`, `identity`, `graph`, `index`, `tests`) with zero new crate dependencies; 132 tests pass (`+17` new P1 tests covering G01–G15, reachability oracle, validation, determinism, sidecar round-trip, and tamper rejection); `fmt` and `clippy -D warnings` clean. |
 | 2026-12-20 | P2 | `5686b5b` | Implemented `src/semantic/` (`scip`, `host`, `providers/{rust,python}`, `tests`) with zero new crate dependencies; 137 default tests + 1 live native `rust-analyzer`/`pyrefly` integration test pass; `fmt` and `clippy -D warnings` clean. |
-| 2026-12-20 | P3 | uncommitted (`features/semantic-analysis`) | Implemented `TsrsProvider` (`src/semantic/providers/typescript.rs`) using `tsrs --api --async` batch JSON-RPC + Tree-sitter TS/TSX AST; 138 default tests + 2 live native provider tests (`rust-analyzer`, `pyrefly`, `tsrs`) pass; `fmt` and `clippy -D warnings` clean. |
+| 2026-12-20 | P3 | `747c43c` | Implemented `TsrsProvider` (`src/semantic/providers/typescript.rs`) using `tsrs --api --async` batch JSON-RPC + Tree-sitter TS/TSX AST; 138 default tests + 2 live native provider tests (`rust-analyzer`, `pyrefly`, `tsrs`) pass; `fmt` and `clippy -D warnings` clean. |
+| 2026-12-20 | P4 | uncommitted (`features/semantic-analysis`) | Added opt-in architecture policy schema (`src/config.rs`), `module-cycle-growth`, `module-coupling-growth`, `wide-directory`, `long-file` (`src/architecture/rules/`), `GitRepository::capture_full_snapshot`, and CLI `semantic export`/`import-scip`/`arch-index` + trusted-base-policy `check`; 141 default tests pass; `fmt` and `clippy -D warnings` clean. |
