@@ -11,7 +11,8 @@ functions in supported source files. It runs locally, uses no model, and makes
 no network request during analysis.
 
 See the [user guide](docs/user/index.md) for installation, commands,
-configuration, rule behavior, and CI setup.
+configuration, rule behavior, and CI setup, and [WHATS_NEW.md](WHATS_NEW.md)
+for highlights in **v0.8.0**.
 
 ```text
 main commit ── slop-gate index ──► versioned baseline artifact
@@ -29,6 +30,28 @@ pull request ── slop-gate check ────────┴──► human, 
 | `unsafe-surface-growth` | Did this change add unsafe surface? | Added unsafe blocks, declarations, implementations, or extern blocks. |
 | `dependency-surface-growth` | Did this change expand production dependency surface? | New direct edges or added features/default features. |
 | `structural-erosion` | Is complexity becoming concentrated in high-complexity functions? | High-complexity function mass divided by total function mass. |
+
+### Architectural & physical layout rules (opt-in, default `off`)
+
+Slop Gate v0.8.0 adds differential architectural regression gates powered by
+optional external native providers — **Rust** (`rust-analyzer`), **TypeScript/TSX**
+(`tsrs`, no Node.js), and **Python** (`pyrefly`, no Python runtime) — plus
+provider-free physical layout rules. Default structural-only builds add **zero**
+compiler dependencies.
+
+| Rule | Question it answers | Measurement |
+| --- | --- | --- |
+| `module-cycle-growth` | Did this change introduce or expand a sibling-module cycle? | New mutually reachable pairs and internal edges in LCA-projected SCCs, with shortest cycle witnesses. |
+| `module-coupling-growth` | Did a module take on too many new internal dependencies? | Newly added outgoing internal edges per module (even if net fan-out is unchanged). |
+| `tangle-growth` | Did declaration-level tangles or tangled function mass grow? | Multi-module or `> most_in_mind` declaration SCCs joined to structural `FunctionRecord.mass`. |
+| `module-depth-erosion` | Did a module become shallower or widen its consumed interface? | Externally consumed vs hidden operations (with forwarding-wrapper attribution) and depth ratio. |
+| `encapsulation-erosion` | Did external code start writing or reaching into private state? | New external field writes or representation reach (including forwarding getters) on behavioral types. |
+| `wide-directory` | Did a directory cross or grow past its child limit? | Immediate source files and subdirectories per non-root directory (no semantic provider needed). |
+| `long-file` | Did a source file cross or grow past its physical line limit? | CRLF-normalized physical line count (no semantic provider needed). |
+
+See [Semantic architecture](docs/user/SEMANTIC-ARCHITECTURE.md),
+[examples/architecture_gate.rs](examples/architecture_gate.rs), and
+[docs/ARCHITECTURE-CALIBRATION-REPORT.md](docs/ARCHITECTURE-CALIBRATION-REPORT.md).
 
 Cyclomatic complexity (CC) counts independent control-flow paths. Source lines
 of code (SLOC) exclude blank and comment-only lines. Identifiers and literals
@@ -292,7 +315,7 @@ refactor when possible.
 | --- | --- |
 | `0` | Analysis completed without error-severity findings. |
 | `1` | Analysis completed with at least one error-severity finding. |
-| `2` | Configuration, Git, artifact, or analyzer failure prevented a trustworthy result. |
+| `2` | Configuration, Git, artifact, missing semantic facts, analyzer failure, or incomplete coverage for an error-severity semantic rule prevented a trustworthy result. |
 
 Warnings are always reported. They do not fail the command.
 
@@ -321,5 +344,8 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-The full design and phase history live in
-[docs/SLOP-GATE-PLAN.md](docs/SLOP-GATE-PLAN.md) and [HANDOFF.md](HANDOFF.md).
+The full design, semantic analysis specification, and phase history live in
+[docs/SLOP-GATE-PLAN.md](docs/SLOP-GATE-PLAN.md),
+[docs/plans/SEMANTIC_ANALYSIS.md](docs/plans/SEMANTIC_ANALYSIS.md),
+[docs/plans/SEMANTIC_ANALYSIS_TRACKER.md](docs/plans/SEMANTIC_ANALYSIS_TRACKER.md),
+and [HANDOFF.md](HANDOFF.md).

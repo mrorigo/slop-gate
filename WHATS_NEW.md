@@ -1,4 +1,4 @@
-# What's New in Slop Gate
+# What's New in Slop Gate v0.8.0
 
 ## Native Semantic Analysis & Architectural Regression Gates
 
