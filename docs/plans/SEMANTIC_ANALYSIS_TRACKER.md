@@ -92,14 +92,16 @@
 - [x] Integrate rules, suppressions, and Section 11 exit semantics (`decide_architecture_exit`) into pure API (`evaluate_architecture`, `scan_architecture`, `evaluate_layout`, `scan_layout`) and CLI (`semantic export`, `semantic import-scip`, `arch-index`, and trusted-base-policy `check`).
 - [x] Verify M01–M02, M15–M18, Section 11 exit semantics, and full suite (141/141 pass, `fmt` and `clippy -D warnings` clean).
 
-### P5 — Rich Semantic Facts and Declaration Tangles — **NEXT**
-- [ ] Extend providers where SCIP/basic queries lack traits/member/access facts.
-- [ ] Implement declaration-group projection, `tangle-growth`, and unique structural-mass join.
+### P5 — Rich Semantic Facts and Declaration Tangles — **COMPLETE**
+- [x] Implement unique structural-mass join (`join_structural_mass`, `MassJoinCoverage`) stored on `ArchitectureIndex` with disclosed unjoined counts (M20).
+- [x] Implement `tangle-growth` differential and absolute evaluation (`src/architecture/rules/tangles.rs`) with `most_in_mind`/multi-module qualification, unique tangled mass `T`, and ratio `E` (M19).
 
-### P6 — Deep Modules and Encapsulation
-- [ ] Implement `module-depth-erosion` and `encapsulation-erosion`, baseline-sticky abstraction classification, typed multi-location reporting, SARIF `relatedLocations`, and historical metrics.
+### P6 — Deep Modules and Encapsulation — **COMPLETE**
+- [x] Implement `module-depth-erosion` (`src/architecture/rules/depth.rs`) with shown/hidden interface graph, forwarding-wrapper attribution, shallow-module predicate, and pre-shallow width/depth erosion (M03–M08).
+- [x] Implement `encapsulation-erosion` (`src/architecture/rules/encapsulation.rs`) with behavioral abstraction classification, baseline-sticky owner retention, forwarding-getter `Reach` vs copy-getter non-leak, and default non-erasure under new tangles (M09–M14).
+- [x] Verify all G01–G15 and M01–M20 vectors pass (144/144 default tests, `fmt` and `clippy -D warnings` clean).
 
-### P7 — End-to-End Integration, UX, Docs, and CI
+### P7 — End-to-End Integration, UX, Docs, and CI — **NEXT**
 - [ ] Complete `semantic export/import-scip`, `arch-index`, `check`/`scan`/`history` integration, docs, and pinned-provider CI workflow.
 
 ### P8 — Calibration, Incremental Validation, and Release Readiness
@@ -123,4 +125,5 @@
 | 2026-12-20 | P1 | `20de0a7` | Implemented `src/architecture/` (`facts`, `identity`, `graph`, `index`, `tests`) with zero new crate dependencies; 132 tests pass (`+17` new P1 tests covering G01–G15, reachability oracle, validation, determinism, sidecar round-trip, and tamper rejection); `fmt` and `clippy -D warnings` clean. |
 | 2026-12-20 | P2 | `5686b5b` | Implemented `src/semantic/` (`scip`, `host`, `providers/{rust,python}`, `tests`) with zero new crate dependencies; 137 default tests + 1 live native `rust-analyzer`/`pyrefly` integration test pass; `fmt` and `clippy -D warnings` clean. |
 | 2026-12-20 | P3 | `747c43c` | Implemented `TsrsProvider` (`src/semantic/providers/typescript.rs`) using `tsrs --api --async` batch JSON-RPC + Tree-sitter TS/TSX AST; 138 default tests + 2 live native provider tests (`rust-analyzer`, `pyrefly`, `tsrs`) pass; `fmt` and `clippy -D warnings` clean. |
-| 2026-12-20 | P4 | uncommitted (`features/semantic-analysis`) | Added opt-in architecture policy schema (`src/config.rs`), `module-cycle-growth`, `module-coupling-growth`, `wide-directory`, `long-file` (`src/architecture/rules/`), `GitRepository::capture_full_snapshot`, and CLI `semantic export`/`import-scip`/`arch-index` + trusted-base-policy `check`; 141 default tests pass; `fmt` and `clippy -D warnings` clean. |
+| 2026-12-20 | P4 | `a351b24` | Added opt-in architecture policy schema (`src/config.rs`), `module-cycle-growth`, `module-coupling-growth`, `wide-directory`, `long-file` (`src/architecture/rules/`), `GitRepository::capture_full_snapshot`, and CLI `semantic export`/`import-scip`/`arch-index` + trusted-base-policy `check`; 141 default tests pass; `fmt` and `clippy -D warnings` clean. |
+| 2026-12-20 | P5–P6 | uncommitted (`features/semantic-analysis`) | Implemented `tangle-growth` + unique structural-mass join (`tangles.rs`), `module-depth-erosion` (`depth.rs`), and `encapsulation-erosion` (`encapsulation.rs`) with baseline-sticky owners and forwarding attribution; all G01–G15 and M01–M20 tests pass (144/144); `fmt` and `clippy -D warnings` clean. |

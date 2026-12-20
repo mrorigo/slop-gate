@@ -3,7 +3,10 @@
 
 pub mod coupling;
 pub mod cycles;
+pub mod depth;
+pub mod encapsulation;
 pub mod layout;
+pub mod tangles;
 
 use std::collections::BTreeMap;
 

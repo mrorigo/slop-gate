@@ -1027,6 +1027,8 @@ severity = "warn"
         declarations: vec![],
         references: vec![],
         coverage: vec![],
+        declaration_mass: BTreeMap::new(),
+        mass_join_coverage: Default::default(),
         completeness: crate::api::Completeness {
             complete: true,
             reasons: vec![],
@@ -1034,4 +1036,556 @@ severity = "warn"
         content_hash: Digest::of_bytes(b"h"),
     };
     assert!(scan_architecture(&empty_idx, &policy_err, &ArchitectureLimits::default()).is_err());
+}
+
+#[test]
+fn m03_through_m08_module_depth_erosion_and_forwarding_wrappers() {
+    let policy = parse_policy(
+        br#"
+version = 1
+[architecture]
+most_in_mind = 7
+[rules.module_depth_erosion]
+severity = "warn"
+max_interface_growth = 0.20
+min_new_operations = 2
+max_depth_decline = 0.15
+"#,
+    )
+    .unwrap();
+    let rule = &policy.config().rules.module_depth_erosion;
+
+    let build_depth_scenario = |shown: usize, hidden: usize, with_wrapper: bool| {
+        let modules = vec![
+            ModuleRecord {
+                id: ModuleId("target".into()),
+                language: Language::TypeScript,
+                project: ProjectId("p".into()),
+                logical_path: vec!["target".into()],
+                parent: None,
+                source_files: vec!["src/target.ts".into()],
+                is_test: false,
+                is_generated: false,
+            },
+            ModuleRecord {
+                id: ModuleId("caller".into()),
+                language: Language::TypeScript,
+                project: ProjectId("p".into()),
+                logical_path: vec!["caller".into()],
+                parent: None,
+                source_files: vec!["src/caller.ts".into()],
+                is_test: false,
+                is_generated: false,
+            },
+        ];
+        let mut decls = vec![
+            DeclarationRecord {
+                id: DeclarationId("caller::use".into()),
+                module: ModuleId("caller".into()),
+                kind: DeclarationKind::Function,
+                name: "use_all".into(),
+                qualified_name: "caller::use".into(),
+                owner: None,
+                visibility: Visibility::Public,
+                definition: span("src/caller.ts", 1),
+                body: None,
+                exported: Some(true),
+                forwards_to: None,
+                forwards_field: None,
+                origin: Origin::Source,
+            },
+            DeclarationRecord {
+                id: DeclarationId("target::Svc".into()),
+                module: ModuleId("target".into()),
+                kind: DeclarationKind::Type,
+                name: "Svc".into(),
+                qualified_name: "target::Svc".into(),
+                owner: None,
+                visibility: Visibility::Public,
+                definition: span("src/target.ts", 1),
+                body: None,
+                exported: Some(true),
+                forwards_to: None,
+                forwards_field: None,
+                origin: Origin::Source,
+            },
+        ];
+        let mut refs = Vec::new();
+        for i in 0..shown {
+            let id = DeclarationId(format!("target::Svc#s{i}"));
+            decls.push(DeclarationRecord {
+                id: id.clone(),
+                module: ModuleId("target".into()),
+                kind: DeclarationKind::Method,
+                name: format!("s{i}"),
+                qualified_name: id.0.clone(),
+                owner: Some(DeclarationId("target::Svc".into())),
+                visibility: Visibility::Public,
+                definition: span("src/target.ts", 1),
+                body: None,
+                exported: Some(true),
+                forwards_to: None,
+                forwards_field: None,
+                origin: Origin::Source,
+            });
+            let call_target = if with_wrapper && i == 0 {
+                let wrap_id = DeclarationId("target::wrap_s0".into());
+                decls.push(DeclarationRecord {
+                    id: wrap_id.clone(),
+                    module: ModuleId("target".into()),
+                    kind: DeclarationKind::Function,
+                    name: "wrap_s0".into(),
+                    qualified_name: wrap_id.0.clone(),
+                    owner: None,
+                    visibility: Visibility::Public,
+                    definition: span("src/target.ts", 1),
+                    body: None,
+                    exported: Some(true),
+                    forwards_to: Some(id.clone()),
+                    forwards_field: None,
+                    origin: Origin::Source,
+                });
+                wrap_id
+            } else {
+                id
+            };
+            refs.push(ReferenceRecord {
+                from: DeclarationId("caller::use".into()),
+                target: ReferenceTarget::Internal(call_target),
+                kinds: BTreeSet::from([ReferenceKind::Call]),
+                resolution: Resolution::Semantic,
+                site: span("src/caller.ts", 1),
+                context: ctx(),
+                type_only: false,
+                dynamic_or_conditional: false,
+            });
+        }
+        for i in 0..hidden {
+            let id = DeclarationId(format!("target::Svc#h{i}"));
+            decls.push(DeclarationRecord {
+                id: id.clone(),
+                module: ModuleId("target".into()),
+                kind: DeclarationKind::Method,
+                name: format!("h{i}"),
+                qualified_name: id.0.clone(),
+                owner: Some(DeclarationId("target::Svc".into())),
+                visibility: Visibility::Private,
+                definition: span("src/target.ts", 1),
+                body: None,
+                exported: Some(false),
+                forwards_to: None,
+                forwards_field: None,
+                origin: Origin::Source,
+            });
+        }
+        if with_wrapper {
+            // M08: unused forwarding wrappers must not count as hidden behavior.
+            for i in 0..5 {
+                decls.push(DeclarationRecord {
+                    id: DeclarationId(format!("target::unused_wrap_{i}")),
+                    module: ModuleId("target".into()),
+                    kind: DeclarationKind::Function,
+                    name: format!("unused_wrap_{i}"),
+                    qualified_name: format!("target::unused_wrap_{i}"),
+                    owner: None,
+                    visibility: Visibility::Private,
+                    definition: span("src/target.ts", 1),
+                    body: None,
+                    exported: Some(false),
+                    forwards_to: Some(DeclarationId("target::Svc#s0".into())),
+                    forwards_field: None,
+                    origin: Origin::Source,
+                });
+            }
+        }
+        crate::architecture::compute_module_depth_metrics(
+            &modules,
+            &decls,
+            &refs,
+            &BTreeMap::new(),
+            7,
+            true,
+            true,
+        )
+    };
+
+    // M03: 7/7 -> 9/7 becomes newly shallow
+    let m_7_7 = build_depth_scenario(7, 7, false);
+    let m_9_7 = build_depth_scenario(9, 7, false);
+    assert!(!m_7_7[&ModuleId("target".into())].is_shallow);
+    assert!(m_9_7[&ModuleId("target".into())].is_shallow);
+    let f_m03 =
+        crate::architecture::rules::depth::evaluate_module_depth_erosion(&m_7_7, &m_9_7, rule, 7);
+    assert_eq!(f_m03.len(), 1);
+
+    // M04: 9/12 -> 14/12 interface growth + depth decline even while not shallow (W < H? 14 >= 12 is shallow, test 8/20 -> 12/20 pre-shallow!)
+    let m_8_20 = build_depth_scenario(8, 20, false);
+    let m_12_20 = build_depth_scenario(12, 20, false);
+    assert!(!m_12_20[&ModuleId("target".into())].is_shallow);
+    let f_m04 = crate::architecture::rules::depth::evaluate_module_depth_erosion(
+        &m_8_20, &m_12_20, rule, 7,
+    );
+    assert_eq!(f_m04.len(), 1);
+
+    // M05: 9/3 unchanged -> scan finds it, check does not
+    let m_9_3 = build_depth_scenario(9, 3, false);
+    assert!(
+        crate::architecture::rules::depth::evaluate_module_depth_erosion(&m_9_3, &m_9_3, rule, 7)
+            .is_empty()
+    );
+    assert_eq!(
+        crate::architecture::rules::depth::scan_module_depth(&m_9_3, rule, 7).len(),
+        1
+    );
+
+    // M06: 9/3 -> 9/2 existing shallow worsens
+    let m_9_2 = build_depth_scenario(9, 2, false);
+    assert_eq!(
+        crate::architecture::rules::depth::evaluate_module_depth_erosion(&m_9_3, &m_9_2, rule, 7)
+            .len(),
+        1
+    );
+
+    // M07 & M08: forwarding wrapper preserves underlying width (9) and unused wrappers do not add to hidden (3)
+    let m_9_3_wrap = build_depth_scenario(9, 3, true);
+    assert_eq!(m_9_3_wrap[&ModuleId("target".into())].shown, 9);
+    assert_eq!(m_9_3_wrap[&ModuleId("target".into())].hidden, 3);
+}
+
+#[test]
+fn m09_through_m14_encapsulation_erosion_getters_sticky_owners_and_tangles() {
+    let policy = parse_policy(
+        br#"
+version = 1
+[rules.encapsulation_erosion]
+severity = "warn"
+max_new_external_writers = 0
+max_new_reach_relationships = 0
+"#,
+    )
+    .unwrap();
+    let rule = &policy.config().rules.encapsulation_erosion;
+
+    let modules = vec![ModuleRecord {
+        id: ModuleId("m".into()),
+        language: Language::TypeScript,
+        project: ProjectId("p".into()),
+        logical_path: vec!["m".into()],
+        parent: None,
+        source_files: vec!["src/m.ts".into()],
+        is_test: false,
+        is_generated: false,
+    }];
+
+    let make_decls = |field_vis: Visibility| {
+        vec![
+            DeclarationRecord {
+                id: DeclarationId("Q".into()),
+                module: ModuleId("m".into()),
+                kind: DeclarationKind::Type,
+                name: "Q".into(),
+                qualified_name: "Q".into(),
+                owner: None,
+                visibility: Visibility::Public,
+                definition: span("src/m.ts", 1),
+                body: None,
+                exported: Some(true),
+                forwards_to: None,
+                forwards_field: None,
+                origin: Origin::Source,
+            },
+            DeclarationRecord {
+                id: DeclarationId("Q#items".into()),
+                module: ModuleId("m".into()),
+                kind: DeclarationKind::Field,
+                name: "items".into(),
+                qualified_name: "Q#items".into(),
+                owner: Some(DeclarationId("Q".into())),
+                visibility: field_vis,
+                definition: span("src/m.ts", 1),
+                body: None,
+                exported: None,
+                forwards_to: None,
+                forwards_field: None,
+                origin: Origin::Source,
+            },
+            DeclarationRecord {
+                id: DeclarationId("Q#push".into()),
+                module: ModuleId("m".into()),
+                kind: DeclarationKind::Method,
+                name: "push".into(),
+                qualified_name: "Q#push".into(),
+                owner: Some(DeclarationId("Q".into())),
+                visibility: Visibility::Public,
+                definition: span("src/m.ts", 1),
+                body: None,
+                exported: None,
+                forwards_to: None,
+                forwards_field: None,
+                origin: Origin::Source,
+            },
+            // M11: forwarding getter returning backing collection
+            DeclarationRecord {
+                id: DeclarationId("Q#raw_items".into()),
+                module: ModuleId("m".into()),
+                kind: DeclarationKind::Accessor,
+                name: "raw_items".into(),
+                qualified_name: "Q#raw_items".into(),
+                owner: Some(DeclarationId("Q".into())),
+                visibility: Visibility::Public,
+                definition: span("src/m.ts", 1),
+                body: None,
+                exported: None,
+                forwards_to: None,
+                forwards_field: Some(DeclarationId("Q#items".into())),
+                origin: Origin::Source,
+            },
+            // M12: getter returning derived copy (`forwards_field: None`)
+            DeclarationRecord {
+                id: DeclarationId("Q#len".into()),
+                module: ModuleId("m".into()),
+                kind: DeclarationKind::Accessor,
+                name: "len".into(),
+                qualified_name: "Q#len".into(),
+                owner: Some(DeclarationId("Q".into())),
+                visibility: Visibility::Public,
+                definition: span("src/m.ts", 1),
+                body: None,
+                exported: None,
+                forwards_to: None,
+                forwards_field: None,
+                origin: Origin::Source,
+            },
+            DeclarationRecord {
+                id: DeclarationId("Outsider".into()),
+                module: ModuleId("m".into()),
+                kind: DeclarationKind::Function,
+                name: "outsider".into(),
+                qualified_name: "Outsider".into(),
+                owner: None,
+                visibility: Visibility::Public,
+                definition: span("src/m.ts", 1),
+                body: None,
+                exported: Some(true),
+                forwards_to: None,
+                forwards_field: None,
+                origin: Origin::Source,
+            },
+        ]
+    };
+
+    let internal_state_ref = ReferenceRecord {
+        from: DeclarationId("Q#push".into()),
+        target: ReferenceTarget::Internal(DeclarationId("Q#items".into())),
+        kinds: BTreeSet::from([ReferenceKind::Write]),
+        resolution: Resolution::Semantic,
+        site: span("src/m.ts", 1),
+        context: ctx(),
+        type_only: false,
+        dynamic_or_conditional: false,
+    };
+
+    // Base: Q has private `items`, Outsider only calls derived `Q#len` (M12: not a leak)
+    let base_decls = make_decls(Visibility::Private);
+    let base_refs = vec![
+        internal_state_ref.clone(),
+        ReferenceRecord {
+            from: DeclarationId("Outsider".into()),
+            target: ReferenceTarget::Internal(DeclarationId("Q#len".into())),
+            kinds: BTreeSet::from([ReferenceKind::Call]),
+            resolution: Resolution::Semantic,
+            site: span("src/m.ts", 1),
+            context: ctx(),
+            type_only: false,
+            dynamic_or_conditional: false,
+        },
+    ];
+    let base_owners = crate::architecture::classify_behavioral_abstractions(
+        &modules,
+        &base_decls,
+        &base_refs,
+        true,
+        true,
+    );
+    assert!(base_owners.contains(&DeclarationId("Q".into())));
+    let base_leaks = crate::architecture::collect_encapsulation_leaks(
+        &modules,
+        &base_decls,
+        &base_refs,
+        &base_owners,
+        None,
+        false,
+        true,
+        true,
+    );
+    assert!(base_leaks.is_empty(), "M12 copy getter must not be a leak");
+
+    // Head: Q exposes `items` as Public (M13 sticky owner), Outsider calls forwarding getter (M11 Reach)
+    // AND writes directly to `Q#items` (M10 Write), AND forms a mutual tangle with Q (M14 default keeps leak!)
+    let head_decls = make_decls(Visibility::Public);
+    let head_refs = vec![
+        internal_state_ref,
+        ReferenceRecord {
+            from: DeclarationId("Outsider".into()),
+            target: ReferenceTarget::Internal(DeclarationId("Q#raw_items".into())),
+            kinds: BTreeSet::from([ReferenceKind::Call]),
+            resolution: Resolution::Semantic,
+            site: span("src/m.ts", 1),
+            context: ctx(),
+            type_only: false,
+            dynamic_or_conditional: false,
+        },
+        ReferenceRecord {
+            from: DeclarationId("Outsider".into()),
+            target: ReferenceTarget::Internal(DeclarationId("Q#items".into())),
+            kinds: BTreeSet::from([ReferenceKind::Write]),
+            resolution: Resolution::Semantic,
+            site: span("src/m.ts", 1),
+            context: ctx(),
+            type_only: false,
+            dynamic_or_conditional: false,
+        },
+    ];
+    let mut sticky_owners = crate::architecture::classify_behavioral_abstractions(
+        &modules,
+        &head_decls,
+        &head_refs,
+        true,
+        true,
+    );
+    assert!(!sticky_owners.contains(&DeclarationId("Q".into())));
+    sticky_owners.extend(base_owners.iter().cloned()); // M13 baseline-sticky
+
+    let tangle_graph = graph_from_edges(&[("Q", "Outsider"), ("Outsider", "Q")]);
+    let head_leaks = crate::architecture::collect_encapsulation_leaks(
+        &modules,
+        &head_decls,
+        &head_refs,
+        &sticky_owners,
+        Some(&tangle_graph),
+        false, // M14 default policy: tangle does NOT erase leak
+        true,
+        true,
+    );
+    let findings = crate::architecture::rules::encapsulation::evaluate_encapsulation_erosion(
+        &base_leaks,
+        &head_leaks,
+        rule,
+    );
+    assert_eq!(
+        findings.len(),
+        2,
+        "must report both new Write (M10) and new Reach (M11)"
+    );
+}
+
+#[test]
+fn m19_and_m20_tangled_mass_growth_and_disclosed_unjoined_coverage() {
+    let policy = parse_policy(
+        br#"
+version = 1
+[rules.tangle_growth]
+severity = "warn"
+mass_growth_limit = 0.08
+"#,
+    )
+    .unwrap();
+    let rule = &policy.config().rules.tangle_growth;
+
+    let decls = vec![
+        DeclarationRecord {
+            id: DeclarationId("a::f".into()),
+            module: ModuleId("a".into()),
+            kind: DeclarationKind::Function,
+            name: "f".into(),
+            qualified_name: "a::f".into(),
+            owner: None,
+            visibility: Visibility::Public,
+            definition: span("src/a.rs", 1),
+            body: None,
+            exported: Some(true),
+            forwards_to: None,
+            forwards_field: None,
+            origin: Origin::Source,
+        },
+        DeclarationRecord {
+            id: DeclarationId("b::g".into()),
+            module: ModuleId("b".into()),
+            kind: DeclarationKind::Function,
+            name: "g".into(),
+            qualified_name: "b::g".into(),
+            owner: None,
+            visibility: Visibility::Public,
+            definition: span("src/b.rs", 1),
+            body: None,
+            exported: Some(true),
+            forwards_to: None,
+            forwards_field: None,
+            origin: Origin::Source,
+        },
+    ];
+
+    // M20: structural index has no matching function for `a::f` or `b::g` -> explicitly unjoined, zero fabricated mass
+    let empty_structural = build_index(
+        &SourceSnapshot {
+            id: "empty".into(),
+            entries: vec![],
+        },
+        &policy,
+        &AtomicBool::new(false),
+        ResourceLimits::default(),
+    )
+    .unwrap();
+    let (joined_map, cov) = crate::architecture::join_structural_mass(&decls, &empty_structural);
+    assert!(joined_map.is_empty());
+    assert_eq!(cov.eligible_declarations, 2);
+    assert_eq!(cov.joined_declarations, 0);
+    assert_eq!(cov.unjoined_declarations, 2);
+    assert_eq!(cov.total_joined_mass, 0.0);
+
+    // M19: Tangled mass 100 -> 110 (+10% > 8%), total mass 200 -> 1000 (ratio falls 0.50 -> 0.11)
+    let g = graph_from_edges(&[("a::f", "b::g"), ("b::g", "a::f")]);
+    let diff = compare_graphs(&g, &g, &empty_renames(), &no_incomplete()).unwrap();
+    let base_mass = BTreeMap::from([
+        (DeclarationId("a::f".into()), 50.0),
+        (DeclarationId("b::g".into()), 50.0),
+    ]);
+    let head_mass = BTreeMap::from([
+        (DeclarationId("a::f".into()), 55.0),
+        (DeclarationId("b::g".into()), 55.0),
+    ]);
+    let base_cov = crate::architecture::MassJoinCoverage {
+        eligible_declarations: 2,
+        joined_declarations: 2,
+        unjoined_declarations: 0,
+        total_joined_mass: 200.0,
+    };
+    let head_cov = crate::architecture::MassJoinCoverage {
+        eligible_declarations: 2,
+        joined_declarations: 2,
+        unjoined_declarations: 0,
+        total_joined_mass: 1000.0,
+    };
+    let findings = crate::architecture::rules::tangles::evaluate_tangle_growth(
+        &diff,
+        &g,
+        &g,
+        &decls,
+        &decls,
+        &base_mass,
+        &head_mass,
+        &base_cov,
+        &head_cov,
+        &[],
+        7,
+        rule,
+        8,
+    );
+    assert_eq!(
+        findings.len(),
+        1,
+        "M19 absolute tangled mass growth must not be concealed by lower ratio"
+    );
+    assert_eq!(findings[0].properties["base_tangled_mass"], "100.00");
+    assert_eq!(findings[0].properties["head_tangled_mass"], "110.00");
 }

@@ -10,19 +10,25 @@ use crate::api::{
     ChangeManifest, Completeness, IncompleteReason, Policy, SnapshotIndex, SourceSnapshot,
 };
 use crate::architecture::facts::{
-    Capability, ContextId, DeclarationRecord, Digest, FileIdentity, ModuleRecord,
+    Capability, ContextId, DeclarationId, DeclarationRecord, Digest, FileIdentity, ModuleRecord,
     ProviderDescriptor, ReferenceRecord, ScopeStatus, SemanticCoverage, SemanticFactBundle,
 };
 use crate::architecture::graph::{
     GraphDiff, ModuleProjectionKind, compare_graphs, incomplete_vertices_from_coverage,
-    project_sibling_module_graphs,
+    project_declaration_graphs, project_sibling_module_graphs,
 };
 use crate::architecture::identity::{RenameMap, compute_snapshot_fingerprint};
 use crate::architecture::rules::{
     ArchSeverity, ArchitectureFinding,
     coupling::{evaluate_module_coupling_growth, scan_module_coupling},
     cycles::{evaluate_module_cycle_growth, scan_module_cycles},
+    depth::{compute_module_depth_metrics, evaluate_module_depth_erosion, scan_module_depth},
+    encapsulation::{
+        classify_behavioral_abstractions, collect_encapsulation_leaks,
+        evaluate_encapsulation_erosion, scan_encapsulation,
+    },
     layout::{evaluate_layout_rules, scan_layout_rules},
+    tangles::{MassJoinCoverage, evaluate_tangle_growth, join_structural_mass, scan_tangles},
 };
 use crate::config::{ArchitectureProjection, IncompleteWarningMode, RuleSeverity};
 use crate::error::{AppError, AppResult};
@@ -70,7 +76,7 @@ impl Default for ArchitectureLimits {
 }
 
 /// Independent schema-versioned semantic architecture sidecar for one immutable snapshot.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ArchitectureIndex {
     /// Sidecar schema version; must equal [`ARCHITECTURE_INDEX_SCHEMA_VERSION`].
@@ -99,6 +105,12 @@ pub struct ArchitectureIndex {
     pub references: Vec<ReferenceRecord>,
     /// Granular semantic coverage records.
     pub coverage: Vec<SemanticCoverage>,
+    /// Structural `FunctionRecord.mass` joined by canonical [`DeclarationId`].
+    #[serde(default)]
+    pub declaration_mass: BTreeMap<DeclarationId, f64>,
+    /// Disclosed coverage of the structural-mass join (M20).
+    #[serde(default)]
+    pub mass_join_coverage: MassJoinCoverage,
     /// Aggregate completeness state of this architecture index.
     pub completeness: Completeness,
     /// Canonical BLAKE3 hash over all content fields of this index.
@@ -404,6 +416,8 @@ pub fn build_architecture_index(
     }
 
     let completeness = summarize_completeness(&coverage);
+    let declarations: Vec<DeclarationRecord> = decls_map.into_values().collect();
+    let (declaration_mass, mass_join_coverage) = join_structural_mass(&declarations, structural);
 
     let mut index = ArchitectureIndex {
         schema_version: ARCHITECTURE_INDEX_SCHEMA_VERSION,
@@ -416,9 +430,11 @@ pub fn build_architecture_index(
         context_fingerprints,
         files: files_map.into_values().collect(),
         modules: modules_map.into_values().collect(),
-        declarations: decls_map.into_values().collect(),
+        declarations,
         references,
         coverage,
+        declaration_mass,
+        mass_join_coverage,
         completeness,
         content_hash: Digest(String::new()),
     };
@@ -545,6 +561,123 @@ pub fn evaluate_architecture(
         context_diffs.push(diff);
     }
 
+    // P5: Declaration tangle-growth across per-context declaration graphs.
+    let base_decl_graphs = project_declaration_graphs(
+        &base.modules,
+        &base.declarations,
+        &base.references,
+        arch_cfg.exclude_tests,
+        arch_cfg.exclude_generated,
+    );
+    let head_decl_graphs = project_declaration_graphs(
+        &head.modules,
+        &head.declarations,
+        &head.references,
+        arch_cfg.exclude_tests,
+        arch_cfg.exclude_generated,
+    );
+    let all_decl_contexts: BTreeSet<ContextId> = base_decl_graphs
+        .keys()
+        .chain(head_decl_graphs.keys())
+        .cloned()
+        .collect();
+    for ctx in all_decl_contexts {
+        check_cancelled(cancelled)?;
+        let empty_b = crate::architecture::graph::DirectedGraph::new(ctx.clone());
+        let empty_h = crate::architecture::graph::DirectedGraph::new(ctx.clone());
+        let b_decl = base_decl_graphs.get(&ctx).unwrap_or(&empty_b);
+        let h_decl = head_decl_graphs.get(&ctx).unwrap_or(&empty_h);
+        let decl_diff = compare_graphs(b_decl, h_decl, &renames, &BTreeSet::new())?;
+        findings.extend(evaluate_tangle_growth(
+            &decl_diff,
+            b_decl,
+            h_decl,
+            &base.declarations,
+            &head.declarations,
+            &base.declaration_mass,
+            &head.declaration_mass,
+            &base.mass_join_coverage,
+            &head.mass_join_coverage,
+            &head.modules,
+            arch_cfg.most_in_mind,
+            &cfg.rules.tangle_growth,
+            limits.max_witnesses,
+        ));
+    }
+
+    // P6: Module depth erosion.
+    if cfg.rules.module_depth_erosion.severity != RuleSeverity::Off {
+        let base_depth = compute_module_depth_metrics(
+            &base.modules,
+            &base.declarations,
+            &base.references,
+            &base.declaration_mass,
+            arch_cfg.most_in_mind,
+            arch_cfg.exclude_tests,
+            arch_cfg.exclude_generated,
+        );
+        let head_depth = compute_module_depth_metrics(
+            &head.modules,
+            &head.declarations,
+            &head.references,
+            &head.declaration_mass,
+            arch_cfg.most_in_mind,
+            arch_cfg.exclude_tests,
+            arch_cfg.exclude_generated,
+        );
+        findings.extend(evaluate_module_depth_erosion(
+            &base_depth,
+            &head_depth,
+            &cfg.rules.module_depth_erosion,
+            arch_cfg.most_in_mind,
+        ));
+    }
+
+    // P6: Encapsulation erosion with baseline-sticky behavioral abstraction classification (M13).
+    if cfg.rules.encapsulation_erosion.severity != RuleSeverity::Off {
+        let base_owners = classify_behavioral_abstractions(
+            &base.modules,
+            &base.declarations,
+            &base.references,
+            arch_cfg.exclude_tests,
+            arch_cfg.exclude_generated,
+        );
+        let mut sticky_head_owners = classify_behavioral_abstractions(
+            &head.modules,
+            &head.declarations,
+            &head.references,
+            arch_cfg.exclude_tests,
+            arch_cfg.exclude_generated,
+        );
+        sticky_head_owners.extend(base_owners.iter().cloned());
+
+        let base_leaks = collect_encapsulation_leaks(
+            &base.modules,
+            &base.declarations,
+            &base.references,
+            &base_owners,
+            base_decl_graphs.values().next(),
+            cfg.rules.encapsulation_erosion.tangle_insider_compat,
+            arch_cfg.exclude_tests,
+            arch_cfg.exclude_generated,
+        );
+        let head_leaks = collect_encapsulation_leaks(
+            &head.modules,
+            &head.declarations,
+            &head.references,
+            &sticky_head_owners,
+            head_decl_graphs.values().next(),
+            cfg.rules.encapsulation_erosion.tangle_insider_compat,
+            arch_cfg.exclude_tests,
+            arch_cfg.exclude_generated,
+        );
+        findings.extend(evaluate_encapsulation_erosion(
+            &base_leaks,
+            &head_leaks,
+            &cfg.rules.encapsulation_erosion,
+        ));
+    }
+
     findings.retain(|f| !cfg.is_suppressed(&f.rule_id, &f.path, f.line));
     findings.sort_by(|a, b| {
         (&a.rule_id, &a.path, a.line, &a.fingerprint).cmp(&(
@@ -624,6 +757,61 @@ pub fn scan_architecture(
             projection,
             &cfg.rules.module_coupling_growth,
         ));
+    }
+
+    let decl_graphs = project_declaration_graphs(
+        &index.modules,
+        &index.declarations,
+        &index.references,
+        arch_cfg.exclude_tests,
+        arch_cfg.exclude_generated,
+    );
+    for d_graph in decl_graphs.values() {
+        findings.extend(scan_tangles(
+            d_graph,
+            &index.declarations,
+            arch_cfg.most_in_mind,
+            &cfg.rules.tangle_growth,
+            limits.max_witnesses,
+        ));
+    }
+
+    if cfg.rules.module_depth_erosion.severity != RuleSeverity::Off {
+        let depth = compute_module_depth_metrics(
+            &index.modules,
+            &index.declarations,
+            &index.references,
+            &index.declaration_mass,
+            arch_cfg.most_in_mind,
+            arch_cfg.exclude_tests,
+            arch_cfg.exclude_generated,
+        );
+        findings.extend(scan_module_depth(
+            &depth,
+            &cfg.rules.module_depth_erosion,
+            arch_cfg.most_in_mind,
+        ));
+    }
+
+    if cfg.rules.encapsulation_erosion.severity != RuleSeverity::Off {
+        let owners = classify_behavioral_abstractions(
+            &index.modules,
+            &index.declarations,
+            &index.references,
+            arch_cfg.exclude_tests,
+            arch_cfg.exclude_generated,
+        );
+        let leaks = collect_encapsulation_leaks(
+            &index.modules,
+            &index.declarations,
+            &index.references,
+            &owners,
+            decl_graphs.values().next(),
+            cfg.rules.encapsulation_erosion.tangle_insider_compat,
+            arch_cfg.exclude_tests,
+            arch_cfg.exclude_generated,
+        );
+        findings.extend(scan_encapsulation(&leaks, &cfg.rules.encapsulation_erosion));
     }
 
     findings.retain(|f| !cfg.is_suppressed(&f.rule_id, &f.path, f.line));

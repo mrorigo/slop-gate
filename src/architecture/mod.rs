@@ -32,4 +32,9 @@ pub use index::{
     decide_architecture_exit, evaluate_architecture, evaluate_layout, scan_architecture,
     scan_layout,
 };
+pub use rules::depth::{ModuleDepthMetrics, compute_module_depth_metrics};
+pub use rules::encapsulation::{
+    AccessLeakKey, AccessLeakKind, classify_behavioral_abstractions, collect_encapsulation_leaks,
+};
+pub use rules::tangles::{MassJoinCoverage, compute_tangled_mass, join_structural_mass};
 pub use rules::{ArchSeverity, ArchitectureFinding, EvidenceLocation};
