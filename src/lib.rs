@@ -6,6 +6,7 @@
 
 pub mod analysis;
 pub mod api;
+pub mod architecture;
 pub mod cli;
 mod config;
 mod diff;
