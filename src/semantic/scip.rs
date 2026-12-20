@@ -377,7 +377,13 @@ pub fn normalize_decoded_scip(
             let sym_info = symbol_info_map.get(&occ.symbol).copied();
             let kind = classify_scip_symbol_kind(&occ.symbol, sym_info);
             let name = extract_short_name(&occ.symbol, sym_info);
-            let decl_id = DeclarationId(canonical_scip_symbol_id(&occ.symbol));
+            let raw_id = canonical_scip_symbol_id(&occ.symbol);
+            let decl_id = if envelope.language == Language::Rust && is_rust_build_script(norm_path)
+            {
+                DeclarationId(format!("build-script:{raw_id}"))
+            } else {
+                DeclarationId(raw_id)
+            };
             let origin = if (occ.symbol_roles & ROLE_GENERATED) != 0 {
                 Origin::Generated
             } else {
@@ -453,6 +459,7 @@ pub fn normalize_decoded_scip(
             if (occ.symbol_roles & ROLE_DEFINITION) != 0
                 || occ.symbol.is_empty()
                 || occ.symbol.starts_with("local ")
+                || (envelope.language == Language::Rust && occ.symbol.ends_with(" crate/"))
             {
                 continue;
             }
@@ -1148,6 +1155,10 @@ fn derive_module_identity(
     (id, segments, parent)
 }
 
+fn is_rust_build_script(path: &str) -> bool {
+    path == "build.rs" || path.ends_with("/build.rs")
+}
+
 fn is_likely_test_path(path: &str) -> bool {
     path.starts_with("tests/")
         || path.contains("/tests/")
@@ -1193,10 +1204,14 @@ fn classify_scip_symbol_kind(symbol: &str, info: Option<&DecodedScipSymbol>) -> 
             17 => return DeclarationKind::Function,   // Function
             21 | 53 => return DeclarationKind::Interface, // Interface | Trait
             26 => return DeclarationKind::Method,     // Method
+            29 | 30 => return DeclarationKind::ModuleScope, // Module | Namespace
             80 => return DeclarationKind::Constructor, // Constructor
             55 => return DeclarationKind::Implementation, // Type / Impl
             _ => {}
         }
+    }
+    if symbol.ends_with('/') || symbol.ends_with("/__init__:") {
+        return DeclarationKind::ModuleScope;
     }
     if symbol.ends_with("().") {
         if symbol.contains('#') {

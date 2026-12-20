@@ -225,6 +225,114 @@ fn scip_importer_normalizes_utf16_emoji_crlf_and_strips_version_from_identity() 
 }
 
 #[test]
+fn scip_importer_isolates_build_rs_and_excludes_crate_root_hub_edges() {
+    let snapshot = SourceSnapshot {
+        id: "build-rs-dup".into(),
+        entries: vec![
+            SnapshotEntry {
+                path: "build.rs".into(),
+                kind: EntryKind::File,
+                mode: 0o100644,
+                bytes: b"fn main() {}\n".to_vec(),
+            },
+            SnapshotEntry {
+                path: "src/lib.rs".into(),
+                kind: EntryKind::File,
+                mode: 0o100644,
+                bytes: b"pub mod a;\npub mod b;\n".to_vec(),
+            },
+            SnapshotEntry {
+                path: "src/a.rs".into(),
+                kind: EntryKind::File,
+                mode: 0o100644,
+                bytes: b"pub struct S;\n".to_vec(),
+            },
+            SnapshotEntry {
+                path: "src/b.rs".into(),
+                kind: EntryKind::File,
+                mode: 0o100644,
+                bytes: b"use crate::a::S;\npub fn f(_: S) {}\n".to_vec(),
+            },
+        ],
+    };
+
+    let sym_crate = "rust-analyzer cargo demo 0.1.0 crate/";
+    let sym_a = "rust-analyzer cargo demo 0.1.0 a/";
+    let sym_s = "rust-analyzer cargo demo 0.1.0 a/S#";
+    let sym_f = "rust-analyzer cargo demo 0.1.0 b/f().";
+
+    let doc_build = encode_document(
+        "build.rs",
+        "rust",
+        1,
+        &[encode_occurrence(&[0, 0, 12], sym_crate, 1, &[0, 0, 12])],
+    );
+    let doc_lib = encode_document(
+        "src/lib.rs",
+        "rust",
+        1,
+        &[encode_occurrence(&[0, 0, 10], sym_crate, 1, &[0, 0, 10])],
+    );
+    let doc_a = encode_document(
+        "src/a.rs",
+        "rust",
+        1,
+        &[
+            encode_occurrence(&[0, 0, 13], sym_a, 1, &[0, 0, 13]),
+            encode_occurrence(&[0, 11, 12], sym_s, 1, &[0, 0, 13]),
+        ],
+    );
+    let doc_b = encode_document(
+        "src/b.rs",
+        "rust",
+        1,
+        &[
+            encode_occurrence(&[0, 4, 9], sym_crate, 0, &[]),
+            encode_occurrence(&[0, 11, 12], sym_a, 0, &[]),
+            encode_occurrence(&[0, 14, 15], sym_s, 0, &[]),
+            encode_occurrence(&[1, 7, 8], sym_f, 1, &[1, 0, 1, 17]),
+        ],
+    );
+
+    let scip = encode_index(
+        "rust-analyzer",
+        "1.99.1",
+        &[doc_build, doc_lib, doc_a, doc_b],
+    );
+    let bundle = import_scip_bytes(
+        &scip,
+        &snapshot,
+        &make_envelope(Language::Rust),
+        &ScipImportLimits::default(),
+    )
+    .unwrap();
+
+    // `a/` and `crate/` must be ModuleScope (never tangled declaration nodes).
+    assert!(
+        bundle
+            .declarations
+            .iter()
+            .filter(|d| d.qualified_name.ends_with('/'))
+            .all(|d| d.kind == crate::architecture::DeclarationKind::ModuleScope)
+    );
+
+    // `demo::b` must point ONLY to `demo::a`, never to `demo::build` or `demo::crate`.
+    let graphs = project_sibling_module_graphs(
+        &bundle.modules,
+        &bundle.declarations,
+        &bundle.references,
+        ModuleProjectionKind::Knowledge,
+        true,
+        true,
+    );
+    let edges = graphs[&ContextId("default".into())].edge_pairs();
+    assert_eq!(
+        edges,
+        std::collections::BTreeSet::from([("demo::b".to_string(), "demo::a".to_string())])
+    );
+}
+
+#[test]
 fn scip_decoder_enforces_size_count_and_wire_safety_bounds() {
     let tiny = ScipImportLimits {
         max_scip_bytes: 4,
