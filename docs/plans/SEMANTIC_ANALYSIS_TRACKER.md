@@ -75,12 +75,13 @@
 - [x] Define architecture sidecar v1 (`index.rs`), public additive pure APIs (`build_architecture_index`, `evaluate_architecture`), and error/limit types (`ArchitectureLimits`).
 - [x] Implement independent fixtures, reachability oracle test, and vectors G01–G15 (`src/architecture/tests.rs`).
 
-### P2 — Shared SCIP Importer and Secure Provider Host — **NEXT**
-- [ ] Implement bounded SCIP decoding, range conversions, ID/owner mapping, provenance envelope, and source-bound normalization (`src/semantic/scip.rs`).
-- [ ] Implement explicit export/import command skeleton, worker handshake/limits/trusted config, process cancellation, and sandbox contract (`src/semantic/host.rs`).
-- [ ] Implement Rust exporter adapter, controlled restricted loader path, and Pyrefly SCIP adapter (`src/semantic/providers/{rust,python}.rs`).
+### P2 — Shared SCIP Importer and Secure Provider Host — **COMPLETE**
+- [x] Implement bounded SCIP decoding, UTF-8/UTF-16/UTF-32 range conversions, ID/owner mapping, provenance envelope, and source-bound normalization (`src/semantic/scip.rs`).
+- [x] Implement `SemanticProvider` host trait, `ExecutionTrustMode`, `HostCommandRunner` (`M-MOCKABLE-SYSCALLS`), bounded stdio/timeout/cancellation runner, and safe `MaterializedSnapshot` (`src/semantic/host.rs`).
+- [x] Implement `RustAnalyzerScipProvider` (enforcing `IsolatedSandbox` per P0 canary) and `PyreflyScipProvider` (`--skip-interpreter-query`, nonzero type-error exit handling) (`src/semantic/providers/{rust,python}.rs`).
+- [x] Verify both unit/mock tests (137/137) and live native integration test (`native_rust_analyzer_and_pyrefly_produce_cross_module_graphs` PASSED in 2.15s).
 
-### P3 — `tsrs` Provider
+### P3 — `tsrs` Provider — **NEXT**
 - [ ] Implement native Rust JSON-RPC client for `tsrs --api --async` (`src/semantic/providers/typescript.rs`).
 - [ ] Resolve full project and symbol/member targets via `getSymbolsAtPositions` + alias resolution; normalize exact spans and re-exports.
 - [ ] Compare against `ts-invariants` RunQueue reference fixture; test aliases, TSX, overloads, and explicit coverage.
@@ -117,4 +118,5 @@
 | Date | Phase | Commit | Summary / Evidence |
 |---|---|---|---|
 | 2026-12-20 | P0 | `5207bbe` (baseline) | Verified baseline (115 tests, clippy, fmt, package). Completed P0 spikes for `rust-analyzer 1.99.1`, `tsrs 7.1.0`, `pyrefly 1.5.3` with empirical capability matrix and canary findings. |
-| 2026-12-20 | P1 | uncommitted (`features/semantic-analysis`) | Implemented `src/architecture/` (`facts`, `identity`, `graph`, `index`, `tests`) with zero new crate dependencies; 132 tests pass (`+17` new P1 tests covering G01–G15, reachability oracle, validation, determinism, sidecar round-trip, and tamper rejection); `fmt` and `clippy -D warnings` clean. |
+| 2026-12-20 | P1 | `20de0a7` | Implemented `src/architecture/` (`facts`, `identity`, `graph`, `index`, `tests`) with zero new crate dependencies; 132 tests pass (`+17` new P1 tests covering G01–G15, reachability oracle, validation, determinism, sidecar round-trip, and tamper rejection); `fmt` and `clippy -D warnings` clean. |
+| 2026-12-20 | P2 | uncommitted (`features/semantic-analysis`) | Implemented `src/semantic/` (`scip`, `host`, `providers/{rust,python}`, `tests`) with zero new crate dependencies; 137 default tests + 1 live native `rust-analyzer`/`pyrefly` integration test pass; `fmt` and `clippy -D warnings` clean. |

@@ -15,5 +15,6 @@ mod gate;
 mod git;
 mod path;
 mod sarif;
+pub mod semantic;
 
 pub use error::{AppError, AppResult};
