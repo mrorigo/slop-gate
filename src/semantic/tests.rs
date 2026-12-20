@@ -14,7 +14,8 @@ use crate::semantic::{
     CommandOutput, CommandSpec, ExecutionTrustMode, HostCommandRunner, HostLimits,
     MaterializedSnapshot, PyreflyConfig, PyreflyScipProvider, RustAnalyzerConfig,
     RustAnalyzerScipProvider, ScipImportLimits, ScipProvenanceEnvelope, SemanticProvider,
-    SemanticRequest, decode_scip_index, import_scip_bytes,
+    SemanticRequest, TsrsApiSession, TsrsConfig, TsrsProjectInfo, TsrsProvider, TsrsSessionFactory,
+    TsrsSymbolInfo, decode_scip_index, import_scip_bytes,
 };
 
 // Minimal Protobuf wire encoder for deterministic unit-test SCIP payloads.
@@ -563,4 +564,267 @@ fn native_rust_analyzer_and_pyrefly_produce_cross_module_graphs() {
             "expected demo_py::pkg::b -> demo_py::pkg::a in {py_edges:?}"
         );
     }
+}
+
+struct MockTsrsSession {
+    cwd: PathBuf,
+}
+
+impl TsrsApiSession for MockTsrsSession {
+    fn open_snapshot(
+        &mut self,
+        _tsconfig_abs_paths: &[PathBuf],
+    ) -> AppResult<(u64, Vec<TsrsProjectInfo>)> {
+        Ok((
+            1,
+            vec![TsrsProjectInfo {
+                handle: 1,
+                file_names: vec![
+                    self.cwd.join("src/a.ts").to_string_lossy().into_owned(),
+                    self.cwd.join("src/b.ts").to_string_lossy().into_owned(),
+                ],
+            }],
+        ))
+    }
+
+    fn get_symbols_at_positions(
+        &mut self,
+        _snapshot_id: u64,
+        _project_handle: u64,
+        file_abs_path: &std::path::Path,
+        positions: &[u32],
+    ) -> AppResult<Vec<Option<TsrsSymbolInfo>>> {
+        let a_abs = self.cwd.join("src/a.ts").to_string_lossy().into_owned();
+        let is_b = file_abs_path.ends_with("src/b.ts");
+        let text = std::fs::read_to_string(file_abs_path).unwrap_or_default();
+        Ok(positions
+            .iter()
+            .map(|&pos| {
+                if !is_b {
+                    return None;
+                }
+                let slice = text.get(pos as usize..).unwrap_or("");
+                if slice.starts_with("value") {
+                    Some(TsrsSymbolInfo {
+                        reference: None,
+                        name: "value".into(),
+                        flags: 4,
+                        file_name: Some(a_abs.clone()),
+                        parent_id: None,
+                        symbol_id: Some(10),
+                    })
+                } else if slice.starts_with("inc") {
+                    Some(TsrsSymbolInfo {
+                        reference: None,
+                        name: "inc".into(),
+                        flags: 8192,
+                        file_name: Some(a_abs.clone()),
+                        parent_id: None,
+                        symbol_id: Some(11),
+                    })
+                } else if slice.starts_with("Counter") {
+                    Some(TsrsSymbolInfo {
+                        reference: Some(serde_json::json!({"id": 12})),
+                        name: "Counter".into(),
+                        flags: 2_097_152, // Alias
+                        file_name: Some(file_abs_path.to_string_lossy().into_owned()),
+                        parent_id: None,
+                        symbol_id: Some(12),
+                    })
+                } else {
+                    None
+                }
+            })
+            .collect())
+    }
+
+    fn get_aliased_symbol(
+        &mut self,
+        _snapshot_id: u64,
+        _project_handle: u64,
+        _symbol_ref: &serde_json::Value,
+    ) -> AppResult<Option<TsrsSymbolInfo>> {
+        Ok(Some(TsrsSymbolInfo {
+            reference: None,
+            name: "Counter".into(),
+            flags: 32,
+            file_name: Some(self.cwd.join("src/a.ts").to_string_lossy().into_owned()),
+            parent_id: None,
+            symbol_id: Some(100),
+        }))
+    }
+}
+
+struct MockTsrsFactory;
+
+impl TsrsSessionFactory for MockTsrsFactory {
+    type Session = MockTsrsSession;
+
+    fn start(
+        &self,
+        _executable: &std::path::Path,
+        cwd: &std::path::Path,
+        _limits: &HostLimits,
+    ) -> AppResult<Self::Session> {
+        Ok(MockTsrsSession {
+            cwd: cwd.to_path_buf(),
+        })
+    }
+}
+
+#[test]
+fn tsrs_provider_mock_classifies_writes_calls_and_aliases() {
+    let snapshot = SourceSnapshot {
+        id: "ts-mock".into(),
+        entries: vec![
+            SnapshotEntry {
+                path: "tsconfig.json".into(),
+                kind: EntryKind::File,
+                mode: 0o100644,
+                bytes: b"{}".to_vec(),
+            },
+            SnapshotEntry {
+                path: "src/a.ts".into(),
+                kind: EntryKind::File,
+                mode: 0o100644,
+                bytes: b"export class Counter { public value: number = 0; inc(): void { this.value += 1; } }\n".to_vec(),
+            },
+            SnapshotEntry {
+                path: "src/b.ts".into(),
+                kind: EntryKind::File,
+                mode: 0o100644,
+                bytes: b"import type { Counter } from './a';\nexport function bump(c: Counter): number { c.value = 10; c.inc(); return c.value; }\n".to_vec(),
+            },
+        ],
+    };
+
+    let provider = TsrsProvider::with_factory(
+        TsrsConfig {
+            executable: PathBuf::from("tsrs"),
+            version: "7.1.0".into(),
+            build_digest: None,
+            tsconfig_paths: vec![],
+        },
+        MockTsrsFactory,
+    );
+    let bundle = provider
+        .collect(
+            &SemanticRequest {
+                snapshot,
+                project: ProjectId("demo_ts".into()),
+                context: ContextId("default".into()),
+                trust_mode: ExecutionTrustMode::Restricted,
+                limits: HostLimits::default(),
+            },
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+
+    // Verify Write to `value` and Call to `inc` were classified and resolved internally.
+    assert!(bundle.references.iter().any(|r| {
+        r.kinds.contains(&crate::architecture::ReferenceKind::Write)
+            && matches!(&r.target, ReferenceTarget::Internal(id) if id.0.ends_with("#value"))
+    }));
+    assert!(bundle.references.iter().any(|r| {
+        r.kinds.contains(&crate::architecture::ReferenceKind::Call)
+            && matches!(&r.target, ReferenceTarget::Internal(id) if id.0.ends_with("#inc"))
+    }));
+    // Verify sibling edge `demo_ts::src::b -> demo_ts::src::a`.
+    let graphs = project_sibling_module_graphs(
+        &bundle.modules,
+        &bundle.declarations,
+        &bundle.references,
+        ModuleProjectionKind::Knowledge,
+        true,
+        true,
+    );
+    assert!(
+        graphs[&ContextId("default".into())]
+            .edge_pairs()
+            .contains(&("demo_ts::src::b".into(), "demo_ts::src::a".into()))
+    );
+}
+
+/// Live native integration test exercising standalone `tsrs 7.1.0` (`--api --async`) without Node.js.
+///
+/// Run with: `TSRS_BIN=<path> cargo test --offline -- --ignored native_tsrs_`
+#[test]
+#[ignore]
+fn native_tsrs_resolves_cross_module_members_barrels_and_is_deterministic() {
+    let tsrs_bin = std::env::var("TSRS_BIN").expect("set TSRS_BIN to standalone tsrs binary");
+    let snapshot = SourceSnapshot {
+        id: "native-ts".into(),
+        entries: vec![
+            SnapshotEntry {
+                path: "tsconfig.json".into(),
+                kind: EntryKind::File,
+                mode: 0o100644,
+                bytes: br#"{"compilerOptions":{"target":"ES2022","module":"ESNext","moduleResolution":"Bundler","strict":true,"noEmit":true},"include":["src/**/*.ts"]}"#.to_vec(),
+            },
+            SnapshotEntry {
+                path: "src/a.ts".into(),
+                kind: EntryKind::File,
+                mode: 0o100644,
+                bytes: b"export class Counter {\n  public value: number = 0;\n  inc(): void { this.value += 1; }\n}\n".to_vec(),
+            },
+            SnapshotEntry {
+                path: "src/barrel/index.ts".into(),
+                kind: EntryKind::File,
+                mode: 0o100644,
+                bytes: b"export { Counter } from '../a';\n".to_vec(),
+            },
+            SnapshotEntry {
+                path: "src/b.ts".into(),
+                kind: EntryKind::File,
+                mode: 0o100644,
+                bytes: b"import { Counter } from './barrel';\nexport function bump(c: Counter): number {\n  c.value = 10;\n  c.inc();\n  return c.value;\n}\n".to_vec(),
+            },
+        ],
+    };
+
+    let provider = TsrsProvider::new(TsrsConfig {
+        executable: PathBuf::from(tsrs_bin),
+        version: "7.1.0".into(),
+        build_digest: None,
+        tsconfig_paths: vec![],
+    });
+    let req = SemanticRequest {
+        snapshot,
+        project: ProjectId("demo_ts".into()),
+        context: ContextId("default".into()),
+        trust_mode: ExecutionTrustMode::Restricted,
+        limits: HostLimits::default(),
+    };
+
+    let b1 = provider.collect(&req, &AtomicBool::new(false)).unwrap();
+    let b2 = provider.collect(&req, &AtomicBool::new(false)).unwrap();
+    assert_eq!(
+        b1.canonical_digest().unwrap(),
+        b2.canonical_digest().unwrap(),
+        "repeated tsrs collections must be byte-identical"
+    );
+
+    // Barrel import must resolve through `src/barrel/index.ts` directly to `src/a.ts`'s Counter/value/inc.
+    assert!(b1.references.iter().any(|r| {
+        r.kinds.contains(&crate::architecture::ReferenceKind::Write)
+            && matches!(&r.target, ReferenceTarget::Internal(id) if id.0.ends_with("Counter#value"))
+    }));
+    assert!(b1.references.iter().any(|r| {
+        r.kinds.contains(&crate::architecture::ReferenceKind::Call)
+            && matches!(&r.target, ReferenceTarget::Internal(id) if id.0.ends_with("Counter#inc"))
+    }));
+
+    let graphs = project_sibling_module_graphs(
+        &b1.modules,
+        &b1.declarations,
+        &b1.references,
+        ModuleProjectionKind::Knowledge,
+        true,
+        true,
+    );
+    let edges = graphs[&ContextId("default".into())].edge_pairs();
+    assert!(
+        edges.contains(&("demo_ts::src::b".into(), "demo_ts::src::a".into())),
+        "expected demo_ts::src::b -> demo_ts::src::a in {edges:?}"
+    );
 }

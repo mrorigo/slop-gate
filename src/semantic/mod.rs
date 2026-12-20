@@ -14,6 +14,8 @@ pub use host::{
 };
 pub use providers::{
     PyreflyConfig, PyreflyScipProvider, RustAnalyzerConfig, RustAnalyzerScipProvider,
+    SystemTsrsSessionFactory, TsrsApiSession, TsrsConfig, TsrsProjectInfo, TsrsProvider,
+    TsrsSessionFactory, TsrsSymbolInfo,
 };
 pub use scip::{
     DecodedScipDocument, DecodedScipIndex, DecodedScipOccurrence, DecodedScipRelationship,

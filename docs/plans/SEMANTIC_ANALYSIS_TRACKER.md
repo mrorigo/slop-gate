@@ -81,12 +81,12 @@
 - [x] Implement `RustAnalyzerScipProvider` (enforcing `IsolatedSandbox` per P0 canary) and `PyreflyScipProvider` (`--skip-interpreter-query`, nonzero type-error exit handling) (`src/semantic/providers/{rust,python}.rs`).
 - [x] Verify both unit/mock tests (137/137) and live native integration test (`native_rust_analyzer_and_pyrefly_produce_cross_module_graphs` PASSED in 2.15s).
 
-### P3 — `tsrs` Provider — **NEXT**
-- [ ] Implement native Rust JSON-RPC client for `tsrs --api --async` (`src/semantic/providers/typescript.rs`).
-- [ ] Resolve full project and symbol/member targets via `getSymbolsAtPositions` + alias resolution; normalize exact spans and re-exports.
-- [ ] Compare against `ts-invariants` RunQueue reference fixture; test aliases, TSX, overloads, and explicit coverage.
+### P3 — `tsrs` Provider — **COMPLETE**
+- [x] Implement native Rust JSON-RPC client for `tsrs --api --async` (`StdioTsrsSession`) behind mockable `TsrsApiSession` / `TsrsSessionFactory` (`src/semantic/providers/typescript.rs`).
+- [x] Combine Tree-sitter TS/TSX AST declaration/access extraction with `getSymbolsAtPositions` batch resolution and `getAliasedSymbol` barrel/import-alias following.
+- [x] Verify deterministic mock-API unit test and live standalone `tsrs 7.1.0` integration test (0.10s, zero Node.js, byte-identical `canonical_digest()` across repeated runs).
 
-### P4 — Module Graph Regression Rules
+### P4 — Module Graph Regression Rules — **NEXT**
 - [ ] Implement module hierarchy and runtime/knowledge projections; `module-cycle-growth`, `module-coupling-growth`, `wide-directory`, and `long-file`.
 - [ ] Integrate CLI and snapshot API paths with trusted base policy, sidecar, coverage, and existing renderers.
 
@@ -119,4 +119,5 @@
 |---|---|---|---|
 | 2026-12-20 | P0 | `5207bbe` (baseline) | Verified baseline (115 tests, clippy, fmt, package). Completed P0 spikes for `rust-analyzer 1.99.1`, `tsrs 7.1.0`, `pyrefly 1.5.3` with empirical capability matrix and canary findings. |
 | 2026-12-20 | P1 | `20de0a7` | Implemented `src/architecture/` (`facts`, `identity`, `graph`, `index`, `tests`) with zero new crate dependencies; 132 tests pass (`+17` new P1 tests covering G01–G15, reachability oracle, validation, determinism, sidecar round-trip, and tamper rejection); `fmt` and `clippy -D warnings` clean. |
-| 2026-12-20 | P2 | uncommitted (`features/semantic-analysis`) | Implemented `src/semantic/` (`scip`, `host`, `providers/{rust,python}`, `tests`) with zero new crate dependencies; 137 default tests + 1 live native `rust-analyzer`/`pyrefly` integration test pass; `fmt` and `clippy -D warnings` clean. |
+| 2026-12-20 | P2 | `5686b5b` | Implemented `src/semantic/` (`scip`, `host`, `providers/{rust,python}`, `tests`) with zero new crate dependencies; 137 default tests + 1 live native `rust-analyzer`/`pyrefly` integration test pass; `fmt` and `clippy -D warnings` clean. |
+| 2026-12-20 | P3 | uncommitted (`features/semantic-analysis`) | Implemented `TsrsProvider` (`src/semantic/providers/typescript.rs`) using `tsrs --api --async` batch JSON-RPC + Tree-sitter TS/TSX AST; 138 default tests + 2 live native provider tests (`rust-analyzer`, `pyrefly`, `tsrs`) pass; `fmt` and `clippy -D warnings` clean. |
