@@ -7,7 +7,7 @@ use crate::architecture::facts::{
     DeclarationId, DeclarationKind, DeclarationRecord, ModuleId, ModuleRecord, ReferenceRecord,
     ReferenceTarget,
 };
-use crate::architecture::graph::DeltaConfidence;
+use crate::architecture::graph::{DeltaConfidence, active_module_map};
 use crate::architecture::rules::{ArchSeverity, ArchitectureFinding, stable_finding_fingerprint};
 use crate::config::ModuleDepthErosionRule;
 
@@ -48,11 +48,7 @@ pub fn compute_module_depth_metrics(
     exclude_tests: bool,
     exclude_generated: bool,
 ) -> BTreeMap<ModuleId, ModuleDepthMetrics> {
-    let active_mods: BTreeMap<&ModuleId, &ModuleRecord> = modules
-        .iter()
-        .filter(|m| (!exclude_tests || !m.is_test) && (!exclude_generated || !m.is_generated))
-        .map(|m| (&m.id, m))
-        .collect();
+    let active_mods = active_module_map(modules, exclude_tests, exclude_generated);
 
     let decl_map: BTreeMap<&DeclarationId, &DeclarationRecord> = declarations
         .iter()

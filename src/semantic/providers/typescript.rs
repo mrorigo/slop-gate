@@ -20,7 +20,10 @@ use crate::architecture::{
     UnresolvedReason, Visibility, compute_snapshot_fingerprint,
 };
 use crate::error::{AppError, AppResult};
-use crate::semantic::host::{HostLimits, MaterializedSnapshot, SemanticProvider, SemanticRequest};
+use crate::semantic::host::{
+    HostLimits, MaterializedSnapshot, SemanticProvider, SemanticRequest, ensure_parent_modules,
+    make_module_scope_decl, provider_context_fingerprint,
+};
 
 /// TypeScript `SymbolFlags` bitmasks relevant to architectural normalization.
 const TS_SYM_PROPERTY: u64 = 4;
@@ -393,12 +396,7 @@ impl<F: TsrsSessionFactory> TsrsProvider<F> {
     }
 
     fn context_fingerprint(&self, request: &SemanticRequest) -> Digest {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(b"tsrs-api-v1\0");
-        hasher.update(self.config.version.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(request.context.0.as_bytes());
-        Digest(hasher.finalize().to_hex().to_string())
+        provider_context_fingerprint(b"tsrs-api-v1", &[&self.config.version, &request.context.0])
     }
 }
 
@@ -537,32 +535,16 @@ impl<F: TsrsSessionFactory> SemanticProvider for TsrsProvider<F> {
                     is_test,
                     is_generated: false,
                 });
-            ensure_ts_parent_modules(&mut modules_map, &mod_id, &request.project, rel_path);
+            ensure_parent_modules(
+                &mut modules_map,
+                &mod_id,
+                Language::TypeScript,
+                &request.project,
+                rel_path,
+            );
 
-            let scope_id = DeclarationId(format!("{}::<module_scope>", mod_id.0));
-            declarations_map
-                .entry(scope_id.clone())
-                .or_insert_with(|| DeclarationRecord {
-                    id: scope_id.clone(),
-                    module: mod_id.clone(),
-                    kind: DeclarationKind::ModuleScope,
-                    name: "<module_scope>".to_string(),
-                    qualified_name: format!("{}::<module_scope>", mod_id.0),
-                    owner: None,
-                    visibility: Visibility::Internal,
-                    definition: SourceSpan {
-                        path: rel_path.clone(),
-                        start: 0,
-                        end: 0,
-                        start_line: 1,
-                        start_col: 1,
-                    },
-                    body: None,
-                    exported: None,
-                    forwards_to: None,
-                    forwards_field: None,
-                    origin: Origin::Source,
-                });
+            let (scope_id, scope_decl) = make_module_scope_decl(&mod_id, rel_path);
+            declarations_map.entry(scope_id).or_insert(scope_decl);
 
             let ast = extract_ts_file_ast(rel_path, text, &mod_id)?;
             for decl in &ast.declarations {
@@ -762,197 +744,187 @@ fn extract_ts_file_ast(path: &str, text: &str, mod_id: &ModuleId) -> AppResult<T
         })?;
 
     let scope_id = DeclarationId(format!("{}::<module_scope>", mod_id.0));
-    let mut declarations = Vec::new();
-    let mut sites = Vec::new();
-
-    walk_ts_node(
-        tree.root_node(),
+    let mut state = TsWalkState {
         path,
         text,
         mod_id,
-        &scope_id,
-        None,
-        false,
-        &mut declarations,
-        &mut sites,
-    );
+        declarations: Vec::new(),
+        sites: Vec::new(),
+    };
+    state.walk(tree.root_node(), &scope_id, None, false);
 
     Ok(TsFileAst {
-        declarations,
-        sites,
+        declarations: state.declarations,
+        sites: state.sites,
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn walk_ts_node(
-    node: Node<'_>,
-    path: &str,
-    text: &str,
-    mod_id: &ModuleId,
-    current_from: &DeclarationId,
-    current_owner: Option<&DeclarationId>,
-    in_type_context: bool,
-    declarations: &mut Vec<DeclarationRecord>,
-    sites: &mut Vec<TsRefSite>,
-) {
-    let kind = node.kind();
-    let is_exported = node
-        .parent()
-        .is_some_and(|p| p.kind() == "export_statement");
-    let next_type_ctx = in_type_context
-        || matches!(
-            kind,
-            "type_annotation"
-                | "type_arguments"
-                | "type_alias_declaration"
-                | "interface_declaration"
-        )
-        || (kind == "import_statement" && node_starts_with_import_type(node, text));
+struct TsWalkState<'a> {
+    path: &'a str,
+    text: &'a str,
+    mod_id: &'a ModuleId,
+    declarations: Vec<DeclarationRecord>,
+    sites: Vec<TsRefSite>,
+}
 
-    match kind {
-        "class_declaration"
-        | "abstract_class_declaration"
-        | "interface_declaration"
-        | "type_alias_declaration"
-        | "enum_declaration"
-        | "function_declaration" => {
-            if let Some(name_node) = node.child_by_field_name("name") {
-                let name = node_text(name_node, text).to_string();
-                let decl_kind = match kind {
-                    "class_declaration" | "abstract_class_declaration" => DeclarationKind::Type,
-                    "interface_declaration" => DeclarationKind::Interface,
-                    "type_alias_declaration" => DeclarationKind::TypeAlias,
-                    "enum_declaration" => DeclarationKind::Enum,
-                    _ => DeclarationKind::Function,
-                };
-                let decl_id = DeclarationId(format!("{}::{}", mod_id.0, name));
-                declarations.push(DeclarationRecord {
-                    id: decl_id.clone(),
-                    module: mod_id.clone(),
-                    kind: decl_kind,
-                    name: name.clone(),
-                    qualified_name: format!("{}::{}", mod_id.0, name),
-                    owner: None,
-                    visibility: if is_exported {
-                        Visibility::Public
-                    } else {
-                        Visibility::Private
-                    },
-                    definition: node_to_span(path, name_node),
-                    body: Some(node_to_span(path, node)),
-                    exported: Some(is_exported),
-                    forwards_to: None,
-                    forwards_field: None,
-                    origin: Origin::Source,
-                });
+impl TsWalkState<'_> {
+    fn walk(
+        &mut self,
+        node: Node<'_>,
+        current_from: &DeclarationId,
+        current_owner: Option<&DeclarationId>,
+        in_type_context: bool,
+    ) {
+        let kind = node.kind();
+        let next_type_ctx = in_type_context
+            || matches!(
+                kind,
+                "type_annotation"
+                    | "type_arguments"
+                    | "type_alias_declaration"
+                    | "interface_declaration"
+            )
+            || (kind == "import_statement" && node_starts_with_import_type(node, self.text));
 
-                let next_owner = matches!(
-                    decl_kind,
-                    DeclarationKind::Type | DeclarationKind::Interface | DeclarationKind::Enum
-                )
-                .then_some(&decl_id);
-                let mut cursor = node.walk();
-                for child in node.children(&mut cursor) {
-                    if child.id() == name_node.id() {
-                        continue;
-                    }
-                    walk_ts_node(
-                        child,
-                        path,
-                        text,
-                        mod_id,
-                        &decl_id,
-                        next_owner.or(current_owner),
-                        next_type_ctx,
-                        declarations,
-                        sites,
-                    );
+        match kind {
+            "class_declaration"
+            | "abstract_class_declaration"
+            | "interface_declaration"
+            | "type_alias_declaration"
+            | "enum_declaration"
+            | "function_declaration" => {
+                if self.walk_top_decl(node, kind, current_owner, next_type_ctx) {
+                    return;
+                }
+            }
+            "method_definition"
+            | "public_field_definition"
+            | "property_signature"
+            | "method_signature" => {
+                if self.walk_member_decl(node, kind, current_owner, next_type_ctx) {
+                    return;
+                }
+            }
+            "identifier" | "property_identifier" | "type_identifier" => {
+                if let Some((kinds, type_only)) = classify_ts_identifier(node, next_type_ctx) {
+                    self.sites.push(TsRefSite {
+                        from: current_from.clone(),
+                        span: node_to_span(self.path, node),
+                        kinds,
+                        type_only,
+                    });
                 }
                 return;
             }
+            _ => {}
         }
-        "method_definition"
-        | "public_field_definition"
-        | "property_signature"
-        | "method_signature" => {
-            if let Some(name_node) = node.child_by_field_name("name") {
-                let name = node_text(name_node, text).to_string();
-                let decl_kind = if kind == "public_field_definition" || kind == "property_signature"
-                {
-                    DeclarationKind::Field
-                } else if name == "constructor" {
-                    DeclarationKind::Constructor
-                } else {
-                    DeclarationKind::Method
-                };
-                let owner_prefix = current_owner
-                    .map(|o| o.0.as_str())
-                    .unwrap_or(mod_id.0.as_str());
-                let decl_id = DeclarationId(format!("{owner_prefix}#{name}"));
-                let visibility = ts_member_visibility(node, text);
-                declarations.push(DeclarationRecord {
-                    id: decl_id.clone(),
-                    module: mod_id.clone(),
-                    kind: decl_kind,
-                    name: name.clone(),
-                    qualified_name: format!("{owner_prefix}#{name}"),
-                    owner: current_owner.cloned(),
-                    visibility,
-                    definition: node_to_span(path, name_node),
-                    body: Some(node_to_span(path, node)),
-                    exported: None,
-                    forwards_to: None,
-                    forwards_field: None,
-                    origin: Origin::Source,
-                });
 
-                let mut cursor = node.walk();
-                for child in node.children(&mut cursor) {
-                    if child.id() == name_node.id() {
-                        continue;
-                    }
-                    walk_ts_node(
-                        child,
-                        path,
-                        text,
-                        mod_id,
-                        &decl_id,
-                        current_owner,
-                        next_type_ctx,
-                        declarations,
-                        sites,
-                    );
-                }
-                return;
-            }
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            self.walk(child, current_from, current_owner, next_type_ctx);
         }
-        "identifier" | "property_identifier" | "type_identifier" => {
-            if let Some((kinds, type_only)) = classify_ts_identifier(node, next_type_ctx) {
-                sites.push(TsRefSite {
-                    from: current_from.clone(),
-                    span: node_to_span(path, node),
-                    kinds,
-                    type_only,
-                });
-            }
-            return;
-        }
-        _ => {}
     }
 
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        walk_ts_node(
-            child,
-            path,
-            text,
-            mod_id,
-            current_from,
-            current_owner,
-            next_type_ctx,
-            declarations,
-            sites,
-        );
+    fn walk_top_decl(
+        &mut self,
+        node: Node<'_>,
+        kind: &str,
+        current_owner: Option<&DeclarationId>,
+        next_type_ctx: bool,
+    ) -> bool {
+        let Some(name_node) = node.child_by_field_name("name") else {
+            return false;
+        };
+        let is_exported = node
+            .parent()
+            .is_some_and(|p| p.kind() == "export_statement");
+        let name = node_text(name_node, self.text).to_string();
+        let decl_kind = match kind {
+            "class_declaration" | "abstract_class_declaration" => DeclarationKind::Type,
+            "interface_declaration" => DeclarationKind::Interface,
+            "type_alias_declaration" => DeclarationKind::TypeAlias,
+            "enum_declaration" => DeclarationKind::Enum,
+            _ => DeclarationKind::Function,
+        };
+        let decl_id = DeclarationId(format!("{}::{}", self.mod_id.0, name));
+        self.declarations.push(DeclarationRecord {
+            id: decl_id.clone(),
+            module: self.mod_id.clone(),
+            kind: decl_kind,
+            name: name.clone(),
+            qualified_name: format!("{}::{}", self.mod_id.0, name),
+            owner: None,
+            visibility: if is_exported {
+                Visibility::Public
+            } else {
+                Visibility::Private
+            },
+            definition: node_to_span(self.path, name_node),
+            body: Some(node_to_span(self.path, node)),
+            exported: Some(is_exported),
+            forwards_to: None,
+            forwards_field: None,
+            origin: Origin::Source,
+        });
+        let next_owner = matches!(
+            decl_kind,
+            DeclarationKind::Type | DeclarationKind::Interface | DeclarationKind::Enum
+        )
+        .then_some(&decl_id);
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            if child.id() != name_node.id() {
+                self.walk(child, &decl_id, next_owner.or(current_owner), next_type_ctx);
+            }
+        }
+        true
+    }
+
+    fn walk_member_decl(
+        &mut self,
+        node: Node<'_>,
+        kind: &str,
+        current_owner: Option<&DeclarationId>,
+        next_type_ctx: bool,
+    ) -> bool {
+        let Some(name_node) = node.child_by_field_name("name") else {
+            return false;
+        };
+        let name = node_text(name_node, self.text).to_string();
+        let decl_kind = if kind == "public_field_definition" || kind == "property_signature" {
+            DeclarationKind::Field
+        } else if name == "constructor" {
+            DeclarationKind::Constructor
+        } else {
+            DeclarationKind::Method
+        };
+        let owner_prefix = current_owner
+            .map(|o| o.0.as_str())
+            .unwrap_or(self.mod_id.0.as_str());
+        let decl_id = DeclarationId(format!("{owner_prefix}#{name}"));
+        let visibility = ts_member_visibility(node, self.text);
+        self.declarations.push(DeclarationRecord {
+            id: decl_id.clone(),
+            module: self.mod_id.clone(),
+            kind: decl_kind,
+            name: name.clone(),
+            qualified_name: format!("{owner_prefix}#{name}"),
+            owner: current_owner.cloned(),
+            visibility,
+            definition: node_to_span(self.path, name_node),
+            body: Some(node_to_span(self.path, node)),
+            exported: None,
+            forwards_to: None,
+            forwards_field: None,
+            origin: Origin::Source,
+        });
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            if child.id() != name_node.id() {
+                self.walk(child, &decl_id, current_owner, next_type_ctx);
+            }
+        }
+        true
     }
 }
 
@@ -1228,48 +1200,4 @@ fn derive_ts_module(path: &str, project: &ProjectId) -> (ModuleId, Vec<String>, 
         None
     };
     (id, segments, parent)
-}
-
-fn ensure_ts_parent_modules(
-    modules_map: &mut BTreeMap<ModuleId, ModuleRecord>,
-    child_id: &ModuleId,
-    project: &ProjectId,
-    fallback_file: &str,
-) {
-    let mut current = child_id.clone();
-    while let Some(parent_id) = modules_map.get(&current).and_then(|m| m.parent.clone()) {
-        if modules_map.contains_key(&parent_id) {
-            break;
-        }
-        let parent_segments: Vec<String> = parent_id
-            .0
-            .strip_prefix(&format!("{}::", project.0))
-            .unwrap_or(&parent_id.0)
-            .split("::")
-            .map(ToOwned::to_owned)
-            .collect();
-        let grandparent = if parent_segments.len() > 1 {
-            Some(ModuleId(format!(
-                "{}::{}",
-                project.0,
-                parent_segments[..parent_segments.len() - 1].join("::")
-            )))
-        } else {
-            None
-        };
-        modules_map.insert(
-            parent_id.clone(),
-            ModuleRecord {
-                id: parent_id.clone(),
-                language: Language::TypeScript,
-                project: project.clone(),
-                logical_path: parent_segments,
-                parent: grandparent,
-                source_files: vec![fallback_file.to_string()],
-                is_test: false,
-                is_generated: false,
-            },
-        );
-        current = parent_id;
-    }
 }

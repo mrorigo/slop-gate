@@ -505,227 +505,13 @@ impl SemanticFactBundle {
     /// Returns [`AppError::Invalid`] if schema version, digests, paths, spans,
     /// duplicate IDs, dangling edges, or parent/owner cycles violate the contract.
     pub fn validate_and_canonicalize(&mut self) -> AppResult<()> {
-        if self.schema_version != SEMANTIC_FACT_SCHEMA_VERSION {
-            return Err(AppError::invalid(
-                "semantic fact bundle",
-                format!(
-                    "unsupported schema_version {}, expected {}",
-                    self.schema_version, SEMANTIC_FACT_SCHEMA_VERSION
-                ),
-            ));
-        }
-
-        self.snapshot_fingerprint.validate("snapshot_fingerprint")?;
-        self.context_fingerprint.validate("context_fingerprint")?;
-
-        if self.provider.name.trim().is_empty() || self.provider.version.trim().is_empty() {
-            return Err(AppError::invalid(
-                "provider descriptor",
-                "provider name and version must be non-empty",
-            ));
-        }
-        if let Some(digest) = &self.provider.build_digest {
-            digest.validate("provider.build_digest")?;
-        }
-
-        let mut file_map: BTreeMap<String, u64> = BTreeMap::new();
-        for file in &self.files {
-            validate_repo_path(&file.path, "file path")?;
-            file.content_hash.validate("file.content_hash")?;
-            if file_map.insert(file.path.clone(), file.byte_len).is_some() {
-                return Err(AppError::invalid(
-                    "semantic fact bundle",
-                    format!("duplicate file identity for {}", file.path),
-                ));
-            }
-        }
-
-        let mut module_parents: BTreeMap<ModuleId, Option<ModuleId>> = BTreeMap::new();
-        for module in &mut self.modules {
-            if module.id.0.is_empty() || module.project.0.is_empty() {
-                return Err(AppError::invalid(
-                    "module record",
-                    "module id and project id must be non-empty",
-                ));
-            }
-            if module.logical_path.is_empty()
-                || module.logical_path.iter().any(|seg| seg.is_empty())
-            {
-                return Err(AppError::invalid(
-                    "module record",
-                    format!("module {} has empty logical_path segment", module.id.0),
-                ));
-            }
-            for src in &module.source_files {
-                validate_repo_path(src, "module.source_files")?;
-                if !file_map.contains_key(src) {
-                    return Err(AppError::invalid(
-                        "module record",
-                        format!("module {} references unknown file {}", module.id.0, src),
-                    ));
-                }
-            }
-            module.source_files.sort();
-            module.source_files.dedup();
-            if module_parents
-                .insert(module.id.clone(), module.parent.clone())
-                .is_some()
-            {
-                return Err(AppError::invalid(
-                    "semantic fact bundle",
-                    format!("duplicate module id {}", module.id.0),
-                ));
-            }
-        }
-        validate_acyclic_parents(&module_parents, "module parent")?;
-
-        let mut decl_owners: BTreeMap<DeclarationId, Option<DeclarationId>> = BTreeMap::new();
-        for decl in &self.declarations {
-            if decl.id.0.is_empty() {
-                return Err(AppError::invalid(
-                    "declaration record",
-                    "declaration id must be non-empty",
-                ));
-            }
-            if !module_parents.contains_key(&decl.module) {
-                return Err(AppError::invalid(
-                    "declaration record",
-                    format!(
-                        "declaration {} references unknown module {}",
-                        decl.id.0, decl.module.0
-                    ),
-                ));
-            }
-            validate_span(&decl.definition, &file_map, "declaration.definition")?;
-            if let Some(body) = &decl.body {
-                validate_span(body, &file_map, "declaration.body")?;
-            }
-            if decl_owners
-                .insert(decl.id.clone(), decl.owner.clone())
-                .is_some()
-            {
-                return Err(AppError::invalid(
-                    "semantic fact bundle",
-                    format!("duplicate declaration id {}", decl.id.0),
-                ));
-            }
-        }
-        validate_acyclic_parents(&decl_owners, "declaration owner")?;
-
-        for decl in &self.declarations {
-            if let Some(target) = &decl.forwards_to
-                && !decl_owners.contains_key(target)
-            {
-                return Err(AppError::invalid(
-                    "declaration record",
-                    format!(
-                        "declaration {} forwards_to unknown declaration {}",
-                        decl.id.0, target.0
-                    ),
-                ));
-            }
-            if let Some(field) = &decl.forwards_field
-                && !decl_owners.contains_key(field)
-            {
-                return Err(AppError::invalid(
-                    "declaration record",
-                    format!(
-                        "declaration {} forwards_field unknown declaration {}",
-                        decl.id.0, field.0
-                    ),
-                ));
-            }
-        }
-
-        for reference in &mut self.references {
-            if reference.context.0.is_empty() {
-                return Err(AppError::invalid(
-                    "reference record",
-                    "reference context must be non-empty",
-                ));
-            }
-            if !decl_owners.contains_key(&reference.from) {
-                return Err(AppError::invalid(
-                    "reference record",
-                    format!("reference from unknown declaration {}", reference.from.0),
-                ));
-            }
-            validate_span(&reference.site, &file_map, "reference.site")?;
-            match &mut reference.target {
-                ReferenceTarget::Internal(target_id) => {
-                    if !decl_owners.contains_key(target_id) {
-                        return Err(AppError::invalid(
-                            "reference record",
-                            format!("reference to unknown declaration {}", target_id.0),
-                        ));
-                    }
-                }
-                ReferenceTarget::External(ext) => {
-                    if ext.package.is_empty() || ext.symbol.is_empty() {
-                        return Err(AppError::invalid(
-                            "reference record",
-                            "external symbol package and symbol must be non-empty",
-                        ));
-                    }
-                }
-                ReferenceTarget::Ambiguous(targets) => {
-                    if targets.is_empty() {
-                        return Err(AppError::invalid(
-                            "reference record",
-                            "ambiguous reference target list must be non-empty",
-                        ));
-                    }
-                    for target_id in targets.iter() {
-                        if !decl_owners.contains_key(target_id) {
-                            return Err(AppError::invalid(
-                                "reference record",
-                                format!(
-                                    "ambiguous reference contains unknown declaration {}",
-                                    target_id.0
-                                ),
-                            ));
-                        }
-                    }
-                    targets.sort();
-                    targets.dedup();
-                }
-                ReferenceTarget::Unresolved { .. } => {}
-            }
-        }
-
-        let mut cov_keys: BTreeSet<(ProjectId, ContextId, Option<String>, Capability)> =
-            BTreeSet::new();
-        for cov in &self.coverage {
-            if cov.project.0.is_empty() || cov.context.0.is_empty() {
-                return Err(AppError::invalid(
-                    "semantic coverage",
-                    "coverage project and context must be non-empty",
-                ));
-            }
-            if let Some(file) = &cov.file {
-                validate_repo_path(file, "coverage.file")?;
-                if !file_map.contains_key(file) {
-                    return Err(AppError::invalid(
-                        "semantic coverage",
-                        format!("coverage references unknown file {}", file),
-                    ));
-                }
-            }
-            if !cov_keys.insert((
-                cov.project.clone(),
-                cov.context.clone(),
-                cov.file.clone(),
-                cov.capability,
-            )) {
-                return Err(AppError::invalid(
-                    "semantic coverage",
-                    format!(
-                        "duplicate coverage record for project={}, context={}, capability={:?}",
-                        cov.project.0, cov.context.0, cov.capability
-                    ),
-                ));
-            }
-        }
+        self.validate_header()?;
+        let file_map = validate_bundle_files(&self.files)?;
+        let module_parents = validate_bundle_modules(&mut self.modules, &file_map)?;
+        let decl_owners =
+            validate_bundle_declarations(&self.declarations, &module_parents, &file_map)?;
+        validate_bundle_references(&mut self.references, &decl_owners, &file_map)?;
+        validate_bundle_coverage(&self.coverage, &file_map)?;
 
         // Canonical deterministic ordering across all collections.
         self.files.sort();
@@ -735,6 +521,30 @@ impl SemanticFactBundle {
         self.references.dedup();
         self.coverage.sort();
 
+        Ok(())
+    }
+
+    fn validate_header(&self) -> AppResult<()> {
+        if self.schema_version != SEMANTIC_FACT_SCHEMA_VERSION {
+            return Err(AppError::invalid(
+                "semantic fact bundle",
+                format!(
+                    "unsupported schema_version {}, expected {}",
+                    self.schema_version, SEMANTIC_FACT_SCHEMA_VERSION
+                ),
+            ));
+        }
+        self.snapshot_fingerprint.validate("snapshot_fingerprint")?;
+        self.context_fingerprint.validate("context_fingerprint")?;
+        if self.provider.name.trim().is_empty() || self.provider.version.trim().is_empty() {
+            return Err(AppError::invalid(
+                "provider descriptor",
+                "provider name and version must be non-empty",
+            ));
+        }
+        if let Some(digest) = &self.provider.build_digest {
+            digest.validate("provider.build_digest")?;
+        }
         Ok(())
     }
 
@@ -749,6 +559,235 @@ impl SemanticFactBundle {
             serde_json::to_vec(self).map_err(|error| AppError::Persistence(error.to_string()))?;
         Ok(Digest::of_bytes(&bytes))
     }
+}
+
+fn validate_bundle_files(files: &[FileIdentity]) -> AppResult<BTreeMap<String, u64>> {
+    let mut file_map: BTreeMap<String, u64> = BTreeMap::new();
+    for file in files {
+        validate_repo_path(&file.path, "file path")?;
+        file.content_hash.validate("file.content_hash")?;
+        if file_map.insert(file.path.clone(), file.byte_len).is_some() {
+            return Err(AppError::invalid(
+                "semantic fact bundle",
+                format!("duplicate file identity for {}", file.path),
+            ));
+        }
+    }
+    Ok(file_map)
+}
+
+fn validate_bundle_modules(
+    modules: &mut [ModuleRecord],
+    file_map: &BTreeMap<String, u64>,
+) -> AppResult<BTreeMap<ModuleId, Option<ModuleId>>> {
+    let mut module_parents: BTreeMap<ModuleId, Option<ModuleId>> = BTreeMap::new();
+    for module in modules {
+        if module.id.0.is_empty() || module.project.0.is_empty() {
+            return Err(AppError::invalid(
+                "module record",
+                "module id and project id must be non-empty",
+            ));
+        }
+        if module.logical_path.is_empty() || module.logical_path.iter().any(String::is_empty) {
+            return Err(AppError::invalid(
+                "module record",
+                format!("module {} has empty logical_path segment", module.id.0),
+            ));
+        }
+        for src in &module.source_files {
+            validate_repo_path(src, "module.source_files")?;
+            if !file_map.contains_key(src) {
+                return Err(AppError::invalid(
+                    "module record",
+                    format!("module {} references unknown file {}", module.id.0, src),
+                ));
+            }
+        }
+        module.source_files.sort();
+        module.source_files.dedup();
+        if module_parents
+            .insert(module.id.clone(), module.parent.clone())
+            .is_some()
+        {
+            return Err(AppError::invalid(
+                "semantic fact bundle",
+                format!("duplicate module id {}", module.id.0),
+            ));
+        }
+    }
+    validate_acyclic_parents(&module_parents, "module parent")?;
+    Ok(module_parents)
+}
+
+fn validate_bundle_declarations(
+    declarations: &[DeclarationRecord],
+    module_parents: &BTreeMap<ModuleId, Option<ModuleId>>,
+    file_map: &BTreeMap<String, u64>,
+) -> AppResult<BTreeMap<DeclarationId, Option<DeclarationId>>> {
+    let mut decl_owners: BTreeMap<DeclarationId, Option<DeclarationId>> = BTreeMap::new();
+    for decl in declarations {
+        if decl.id.0.is_empty() {
+            return Err(AppError::invalid(
+                "declaration record",
+                "declaration id must be non-empty",
+            ));
+        }
+        if !module_parents.contains_key(&decl.module) {
+            return Err(AppError::invalid(
+                "declaration record",
+                format!(
+                    "declaration {} references unknown module {}",
+                    decl.id.0, decl.module.0
+                ),
+            ));
+        }
+        validate_span(&decl.definition, file_map, "declaration.definition")?;
+        if let Some(body) = &decl.body {
+            validate_span(body, file_map, "declaration.body")?;
+        }
+        if decl_owners
+            .insert(decl.id.clone(), decl.owner.clone())
+            .is_some()
+        {
+            return Err(AppError::invalid(
+                "semantic fact bundle",
+                format!("duplicate declaration id {}", decl.id.0),
+            ));
+        }
+    }
+    validate_acyclic_parents(&decl_owners, "declaration owner")?;
+    for decl in declarations {
+        if let Some(target) = &decl.forwards_to
+            && !decl_owners.contains_key(target)
+        {
+            return Err(AppError::invalid(
+                "declaration record",
+                format!(
+                    "declaration {} forwards_to unknown declaration {}",
+                    decl.id.0, target.0
+                ),
+            ));
+        }
+        if let Some(field) = &decl.forwards_field
+            && !decl_owners.contains_key(field)
+        {
+            return Err(AppError::invalid(
+                "declaration record",
+                format!(
+                    "declaration {} forwards_field unknown declaration {}",
+                    decl.id.0, field.0
+                ),
+            ));
+        }
+    }
+    Ok(decl_owners)
+}
+
+fn validate_bundle_references(
+    references: &mut [ReferenceRecord],
+    decl_owners: &BTreeMap<DeclarationId, Option<DeclarationId>>,
+    file_map: &BTreeMap<String, u64>,
+) -> AppResult<()> {
+    for reference in references {
+        if reference.context.0.is_empty() {
+            return Err(AppError::invalid(
+                "reference record",
+                "reference context must be non-empty",
+            ));
+        }
+        if !decl_owners.contains_key(&reference.from) {
+            return Err(AppError::invalid(
+                "reference record",
+                format!("reference from unknown declaration {}", reference.from.0),
+            ));
+        }
+        validate_span(&reference.site, file_map, "reference.site")?;
+        validate_reference_target(&mut reference.target, decl_owners)?;
+    }
+    Ok(())
+}
+
+fn validate_reference_target(
+    target: &mut ReferenceTarget,
+    decl_owners: &BTreeMap<DeclarationId, Option<DeclarationId>>,
+) -> AppResult<()> {
+    match target {
+        ReferenceTarget::Internal(target_id) if !decl_owners.contains_key(target_id) => {
+            Err(AppError::invalid(
+                "reference record",
+                format!("reference to unknown declaration {}", target_id.0),
+            ))
+        }
+        ReferenceTarget::External(ext) if ext.package.is_empty() || ext.symbol.is_empty() => {
+            Err(AppError::invalid(
+                "reference record",
+                "external symbol package and symbol must be non-empty",
+            ))
+        }
+        ReferenceTarget::Ambiguous(targets) => {
+            if targets.is_empty() {
+                return Err(AppError::invalid(
+                    "reference record",
+                    "ambiguous reference target list must be non-empty",
+                ));
+            }
+            for target_id in targets.iter() {
+                if !decl_owners.contains_key(target_id) {
+                    return Err(AppError::invalid(
+                        "reference record",
+                        format!(
+                            "ambiguous reference contains unknown declaration {}",
+                            target_id.0
+                        ),
+                    ));
+                }
+            }
+            targets.sort();
+            targets.dedup();
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn validate_bundle_coverage(
+    coverage: &[SemanticCoverage],
+    file_map: &BTreeMap<String, u64>,
+) -> AppResult<()> {
+    let mut cov_keys: BTreeSet<(ProjectId, ContextId, Option<String>, Capability)> =
+        BTreeSet::new();
+    for cov in coverage {
+        if cov.project.0.is_empty() || cov.context.0.is_empty() {
+            return Err(AppError::invalid(
+                "semantic coverage",
+                "coverage project and context must be non-empty",
+            ));
+        }
+        if let Some(file) = &cov.file {
+            validate_repo_path(file, "coverage.file")?;
+            if !file_map.contains_key(file) {
+                return Err(AppError::invalid(
+                    "semantic coverage",
+                    format!("coverage references unknown file {}", file),
+                ));
+            }
+        }
+        if !cov_keys.insert((
+            cov.project.clone(),
+            cov.context.clone(),
+            cov.file.clone(),
+            cov.capability,
+        )) {
+            return Err(AppError::invalid(
+                "semantic coverage",
+                format!(
+                    "duplicate coverage record for project={}, context={}, capability={:?}",
+                    cov.project.0, cov.context.0, cov.capability
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Validates a repository-relative POSIX path, rejecting traversal, backslashes, and control characters.

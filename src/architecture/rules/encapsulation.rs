@@ -109,21 +109,33 @@ pub fn classify_behavioral_abstractions(
         .collect()
 }
 
+/// Configuration for [`collect_encapsulation_leaks`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LeakCollectionOptions<'a> {
+    /// Optional declaration graph used when `tangle_insider_compat` is enabled.
+    pub decl_graph: Option<&'a DirectedGraph>,
+    /// Whether same-tangle entities are treated as insiders (`ts-invariants` compatibility).
+    pub tangle_insider_compat: bool,
+    /// Exclude test modules.
+    pub exclude_tests: bool,
+    /// Exclude generated modules.
+    pub exclude_generated: bool,
+}
+
 /// Collects deduplicated external [`AccessLeakKey`]s and their sample source sites.
-#[allow(clippy::too_many_arguments)]
 pub fn collect_encapsulation_leaks(
     modules: &[ModuleRecord],
     declarations: &[DeclarationRecord],
     references: &[ReferenceRecord],
     protected_owners: &BTreeSet<DeclarationId>,
-    decl_graph: Option<&DirectedGraph>,
-    tangle_insider_compat: bool,
-    exclude_tests: bool,
-    exclude_generated: bool,
+    options: LeakCollectionOptions<'_>,
 ) -> BTreeMap<AccessLeakKey, Vec<SourceSpan>> {
     let active_mods: BTreeSet<&ModuleId> = modules
         .iter()
-        .filter(|m| (!exclude_tests || !m.is_test) && (!exclude_generated || !m.is_generated))
+        .filter(|m| {
+            (!options.exclude_tests || !m.is_test)
+                && (!options.exclude_generated || !m.is_generated)
+        })
         .map(|m| &m.id)
         .collect();
 
@@ -134,8 +146,9 @@ pub fn collect_encapsulation_leaks(
         .collect();
 
     // Optional compatibility mode: map each declaration group to its SCC index.
-    let scc_of: BTreeMap<String, usize> = if tangle_insider_compat {
-        decl_graph
+    let scc_of: BTreeMap<String, usize> = if options.tangle_insider_compat {
+        options
+            .decl_graph
             .map(|g| {
                 g.strongly_connected_components()
                     .into_iter()
@@ -159,32 +172,10 @@ pub fn collect_encapsulation_leaks(
         else {
             continue;
         };
-
-        // Determine target field and leak kind (direct field access OR forwarding getter reach).
-        let (field_decl, leak_kind) = if target_decl.kind == DeclarationKind::Field {
-            if reference.kinds.contains(&ReferenceKind::Write)
-                || reference.kinds.contains(&ReferenceKind::BorrowMutable)
-            {
-                (target_decl, AccessLeakKind::Write)
-            } else if reference.kinds.contains(&ReferenceKind::Reach) {
-                (target_decl, AccessLeakKind::Reach)
-            } else {
-                // Pure field reads are not leaks by default (Section 8.5).
-                continue;
-            }
-        } else if let Some(backed_field_id) = &target_decl.forwards_field
-            && let Some(backed_field) = decl_map.get(backed_field_id)
-            && (reference.kinds.contains(&ReferenceKind::Call)
-                || reference.kinds.contains(&ReferenceKind::Read)
-                || reference.kinds.contains(&ReferenceKind::Reach))
-        {
-            // Forwarding getter returning backing representation -> Reach (M11).
-            // Getters returning a copy/derived value have forwards_field == None (M12).
-            (backed_field, AccessLeakKind::Reach)
-        } else {
+        let Some((field_decl, leak_kind)) = classify_leak_target(target_decl, reference, &decl_map)
+        else {
             continue;
         };
-
         let Some(owner_id) = &field_decl.owner else {
             continue;
         };
@@ -200,7 +191,7 @@ pub fn collect_encapsulation_leaks(
 
         // Optional ts-invariants compatibility mode: same-tangle entities treated as insiders.
         // Disabled by default so growing a tangle cannot erase an existing leak (M14).
-        if tangle_insider_compat
+        if options.tangle_insider_compat
             && let (Some(&c_scc), Some(&o_scc)) =
                 (scc_of.get(&consumer_owner.0), scc_of.get(&owner_id.0))
             && c_scc == o_scc
@@ -222,6 +213,33 @@ pub fn collect_encapsulation_leaks(
     }
 
     leaks
+}
+
+fn classify_leak_target<'a>(
+    target_decl: &'a DeclarationRecord,
+    reference: &ReferenceRecord,
+    decl_map: &BTreeMap<&'a DeclarationId, &'a DeclarationRecord>,
+) -> Option<(&'a DeclarationRecord, AccessLeakKind)> {
+    if target_decl.kind == DeclarationKind::Field {
+        if reference.kinds.contains(&ReferenceKind::Write)
+            || reference.kinds.contains(&ReferenceKind::BorrowMutable)
+        {
+            return Some((target_decl, AccessLeakKind::Write));
+        }
+        if reference.kinds.contains(&ReferenceKind::Reach) {
+            return Some((target_decl, AccessLeakKind::Reach));
+        }
+        return None;
+    }
+    if let Some(backed_field_id) = &target_decl.forwards_field
+        && let Some(&backed_field) = decl_map.get(backed_field_id)
+        && (reference.kinds.contains(&ReferenceKind::Call)
+            || reference.kinds.contains(&ReferenceKind::Read)
+            || reference.kinds.contains(&ReferenceKind::Reach))
+    {
+        return Some((backed_field, AccessLeakKind::Reach));
+    }
+    None
 }
 
 /// Evaluates `encapsulation-erosion` differentially with baseline-sticky owner classification (M13).

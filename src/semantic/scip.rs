@@ -15,6 +15,7 @@ use crate::architecture::{
 };
 use crate::error::{AppError, AppResult};
 use crate::path::is_relative_path;
+use crate::semantic::host::{ensure_parent_modules, make_module_scope_decl};
 
 /// SCIP symbol role bitmask constants from `scip.proto`.
 const ROLE_DEFINITION: u64 = 0x1;
@@ -345,31 +346,9 @@ pub fn normalize_decoded_scip(
         );
 
         // Synthetic module-level scope declaration for top-level imports/references.
-        let scope_id = DeclarationId(format!("{}::<module_scope>", mod_id.0));
+        let (scope_id, scope_decl) = make_module_scope_decl(&mod_id, norm_path);
         file_module_scope_id.insert(norm_path.clone(), scope_id.clone());
-        declarations_map
-            .entry(scope_id.clone())
-            .or_insert_with(|| DeclarationRecord {
-                id: scope_id,
-                module: mod_id.clone(),
-                kind: DeclarationKind::ModuleScope,
-                name: "<module_scope>".to_string(),
-                qualified_name: format!("{}::<module_scope>", mod_id.0),
-                owner: None,
-                visibility: Visibility::Internal,
-                definition: SourceSpan {
-                    path: norm_path.clone(),
-                    start: 0,
-                    end: 0,
-                    start_line: 1,
-                    start_col: 1,
-                },
-                body: None,
-                exported: None,
-                forwards_to: None,
-                forwards_field: None,
-                origin: Origin::Source,
-            });
+        declarations_map.entry(scope_id).or_insert(scope_decl);
 
         let mut spans_for_file = Vec::new();
         for occ in &doc.occurrences {
@@ -653,6 +632,15 @@ impl<'a> ProtoReader<'a> {
         Self { buf, pos: 0 }
     }
 
+    fn new_checked(buf: &'a [u8], depth: usize) -> AppResult<Self> {
+        if depth == 0 {
+            return Err(AppError::BudgetExceeded(
+                "SCIP protobuf recursion depth exceeded".to_string(),
+            ));
+        }
+        Ok(Self::new(buf))
+    }
+
     fn is_eof(&self) -> bool {
         self.pos >= self.buf.len()
     }
@@ -859,73 +847,55 @@ fn decode_document(
 }
 
 fn decode_occurrence(bytes: &[u8], depth: usize) -> AppResult<DecodedScipOccurrence> {
-    if depth == 0 {
-        return Err(AppError::BudgetExceeded(
-            "SCIP protobuf recursion depth exceeded".to_string(),
-        ));
-    }
-    let mut reader = ProtoReader::new(bytes);
-    let mut range = Vec::new();
-    let mut symbol = String::new();
-    let mut symbol_roles = 0;
-    let mut enclosing_range = Vec::new();
+    let mut reader = ProtoReader::new_checked(bytes, depth)?;
+    let mut occ = DecodedScipOccurrence {
+        range: Vec::new(),
+        symbol: String::new(),
+        symbol_roles: 0,
+        enclosing_range: Vec::new(),
+    };
 
     while !reader.is_eof() {
         let (field_num, wire_type) = reader.read_tag()?;
         match (field_num, wire_type) {
-            (1, 0) => range.push(reader.read_varint()? as i32),
-            (1, 2) => decode_packed_i32(reader.read_bytes()?, &mut range)?,
-            (2, 2) => symbol = reader.read_string()?,
-            (3, 0) => symbol_roles = reader.read_varint()?,
-            (7, 0) => enclosing_range.push(reader.read_varint()? as i32),
-            (7, 2) => decode_packed_i32(reader.read_bytes()?, &mut enclosing_range)?,
+            (1, 0) => occ.range.push(reader.read_varint()? as i32),
+            (1, 2) => decode_packed_i32(reader.read_bytes()?, &mut occ.range)?,
+            (2, 2) => occ.symbol = reader.read_string()?,
+            (3, 0) => occ.symbol_roles = reader.read_varint()?,
+            (7, 0) => occ.enclosing_range.push(reader.read_varint()? as i32),
+            (7, 2) => decode_packed_i32(reader.read_bytes()?, &mut occ.enclosing_range)?,
             (_, wt) => reader.skip_field(wt)?,
         }
     }
 
-    Ok(DecodedScipOccurrence {
-        range,
-        symbol,
-        symbol_roles,
-        enclosing_range,
-    })
+    Ok(occ)
 }
 
 fn decode_symbol_info(bytes: &[u8], depth: usize) -> AppResult<DecodedScipSymbol> {
-    if depth == 0 {
-        return Err(AppError::BudgetExceeded(
-            "SCIP protobuf recursion depth exceeded".to_string(),
-        ));
-    }
-    let mut reader = ProtoReader::new(bytes);
-    let mut symbol = String::new();
-    let mut kind = 0;
-    let mut display_name = String::new();
-    let mut enclosing_symbol = String::new();
-    let mut relationships = Vec::new();
+    let mut reader = ProtoReader::new_checked(bytes, depth)?;
+    let mut info = DecodedScipSymbol {
+        symbol: String::new(),
+        kind: 0,
+        display_name: String::new(),
+        enclosing_symbol: String::new(),
+        relationships: Vec::new(),
+    };
 
     while !reader.is_eof() {
         let (field_num, wire_type) = reader.read_tag()?;
         match (field_num, wire_type) {
-            (1, 2) => symbol = reader.read_string()?,
-            (4, 2) => {
-                let rel_bytes = reader.read_bytes()?;
-                relationships.push(decode_relationship(rel_bytes)?);
-            }
-            (5, 0) => kind = reader.read_varint()?,
-            (6, 2) => display_name = reader.read_string()?,
-            (8, 2) => enclosing_symbol = reader.read_string()?,
+            (1, 2) => info.symbol = reader.read_string()?,
+            (4, 2) => info
+                .relationships
+                .push(decode_relationship(reader.read_bytes()?)?),
+            (5, 0) => info.kind = reader.read_varint()?,
+            (6, 2) => info.display_name = reader.read_string()?,
+            (8, 2) => info.enclosing_symbol = reader.read_string()?,
             (_, wt) => reader.skip_field(wt)?,
         }
     }
 
-    Ok(DecodedScipSymbol {
-        symbol,
-        kind,
-        display_name,
-        enclosing_symbol,
-        relationships,
-    })
+    Ok(info)
 }
 
 fn decode_relationship(bytes: &[u8]) -> AppResult<DecodedScipRelationship> {
@@ -1176,51 +1146,6 @@ fn derive_module_identity(
         None
     };
     (id, segments, parent)
-}
-
-fn ensure_parent_modules(
-    modules_map: &mut BTreeMap<ModuleId, ModuleRecord>,
-    child_id: &ModuleId,
-    language: Language,
-    project: &ProjectId,
-    fallback_file: &str,
-) {
-    let mut current = child_id.clone();
-    while let Some(parent_id) = modules_map.get(&current).and_then(|m| m.parent.clone()) {
-        if modules_map.contains_key(&parent_id) {
-            break;
-        }
-        let parent_segments: Vec<String> = parent_id
-            .0
-            .strip_prefix(&format!("{}::", project.0))
-            .unwrap_or(&parent_id.0)
-            .split("::")
-            .map(ToOwned::to_owned)
-            .collect();
-        let grandparent = if parent_segments.len() > 1 {
-            Some(ModuleId(format!(
-                "{}::{}",
-                project.0,
-                parent_segments[..parent_segments.len() - 1].join("::")
-            )))
-        } else {
-            None
-        };
-        modules_map.insert(
-            parent_id.clone(),
-            ModuleRecord {
-                id: parent_id.clone(),
-                language,
-                project: project.clone(),
-                logical_path: parent_segments,
-                parent: grandparent,
-                source_files: vec![fallback_file.to_string()],
-                is_test: false,
-                is_generated: false,
-            },
-        );
-        current = parent_id;
-    }
 }
 
 fn is_likely_test_path(path: &str) -> bool {

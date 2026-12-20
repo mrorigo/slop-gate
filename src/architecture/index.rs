@@ -24,11 +24,15 @@ use crate::architecture::rules::{
     cycles::{evaluate_module_cycle_growth, scan_module_cycles},
     depth::{compute_module_depth_metrics, evaluate_module_depth_erosion, scan_module_depth},
     encapsulation::{
-        classify_behavioral_abstractions, collect_encapsulation_leaks,
+        LeakCollectionOptions, classify_behavioral_abstractions, collect_encapsulation_leaks,
         evaluate_encapsulation_erosion, scan_encapsulation,
     },
+    finalize_findings,
     layout::{evaluate_layout_rules, scan_layout_rules},
-    tangles::{MassJoinCoverage, evaluate_tangle_growth, join_structural_mass, scan_tangles},
+    tangles::{
+        MassJoinCoverage, TangleEvalContext, evaluate_tangle_growth, join_structural_mass,
+        scan_tangles,
+    },
 };
 use crate::config::{ArchitectureProjection, IncompleteWarningMode, RuleSeverity};
 use crate::error::{AppError, AppResult};
@@ -588,21 +592,20 @@ pub fn evaluate_architecture(
         let b_decl = base_decl_graphs.get(&ctx).unwrap_or(&empty_b);
         let h_decl = head_decl_graphs.get(&ctx).unwrap_or(&empty_h);
         let decl_diff = compare_graphs(b_decl, h_decl, &renames, &BTreeSet::new())?;
-        findings.extend(evaluate_tangle_growth(
-            &decl_diff,
-            b_decl,
-            h_decl,
-            &base.declarations,
-            &head.declarations,
-            &base.declaration_mass,
-            &head.declaration_mass,
-            &base.mass_join_coverage,
-            &head.mass_join_coverage,
-            &head.modules,
-            arch_cfg.most_in_mind,
-            &cfg.rules.tangle_growth,
-            limits.max_witnesses,
-        ));
+        findings.extend(evaluate_tangle_growth(&TangleEvalContext {
+            diff: &decl_diff,
+            base_graph: b_decl,
+            head_graph: h_decl,
+            base_declarations: &base.declarations,
+            head_declarations: &head.declarations,
+            base_decl_mass: &base.declaration_mass,
+            head_decl_mass: &head.declaration_mass,
+            base_mass_cov: &base.mass_join_coverage,
+            head_mass_cov: &head.mass_join_coverage,
+            most_in_mind: arch_cfg.most_in_mind,
+            rule: &cfg.rules.tangle_growth,
+            max_witnesses: limits.max_witnesses,
+        }));
     }
 
     // P6: Module depth erosion.
@@ -656,20 +659,24 @@ pub fn evaluate_architecture(
             &base.declarations,
             &base.references,
             &base_owners,
-            base_decl_graphs.values().next(),
-            cfg.rules.encapsulation_erosion.tangle_insider_compat,
-            arch_cfg.exclude_tests,
-            arch_cfg.exclude_generated,
+            LeakCollectionOptions {
+                decl_graph: base_decl_graphs.values().next(),
+                tangle_insider_compat: cfg.rules.encapsulation_erosion.tangle_insider_compat,
+                exclude_tests: arch_cfg.exclude_tests,
+                exclude_generated: arch_cfg.exclude_generated,
+            },
         );
         let head_leaks = collect_encapsulation_leaks(
             &head.modules,
             &head.declarations,
             &head.references,
             &sticky_head_owners,
-            head_decl_graphs.values().next(),
-            cfg.rules.encapsulation_erosion.tangle_insider_compat,
-            arch_cfg.exclude_tests,
-            arch_cfg.exclude_generated,
+            LeakCollectionOptions {
+                decl_graph: head_decl_graphs.values().next(),
+                tangle_insider_compat: cfg.rules.encapsulation_erosion.tangle_insider_compat,
+                exclude_tests: arch_cfg.exclude_tests,
+                exclude_generated: arch_cfg.exclude_generated,
+            },
         );
         findings.extend(evaluate_encapsulation_erosion(
             &base_leaks,
@@ -806,10 +813,12 @@ pub fn scan_architecture(
             &index.declarations,
             &index.references,
             &owners,
-            decl_graphs.values().next(),
-            cfg.rules.encapsulation_erosion.tangle_insider_compat,
-            arch_cfg.exclude_tests,
-            arch_cfg.exclude_generated,
+            LeakCollectionOptions {
+                decl_graph: decl_graphs.values().next(),
+                tangle_insider_compat: cfg.rules.encapsulation_erosion.tangle_insider_compat,
+                exclude_tests: arch_cfg.exclude_tests,
+                exclude_generated: arch_cfg.exclude_generated,
+            },
         );
         findings.extend(scan_encapsulation(&leaks, &cfg.rules.encapsulation_erosion));
     }
@@ -843,46 +852,32 @@ pub fn evaluate_layout(
     policy: &Policy,
 ) -> Vec<ArchitectureFinding> {
     let cfg = policy.config();
-    let arch_cfg = cfg.architecture_settings();
-    let mut findings = evaluate_layout_rules(
-        base,
-        head,
-        &cfg.rules.wide_directory,
-        &cfg.rules.long_file,
-        arch_cfg.exclude_tests,
-    );
-    findings.retain(|f| !cfg.is_suppressed(&f.rule_id, &f.path, f.line));
-    findings.sort_by(|a, b| {
-        (&a.rule_id, &a.path, a.line, &a.fingerprint).cmp(&(
-            &b.rule_id,
-            &b.path,
-            b.line,
-            &b.fingerprint,
-        ))
-    });
-    findings
+    let exclude_tests = cfg.architecture_settings().exclude_tests;
+    finalize_findings(
+        evaluate_layout_rules(
+            base,
+            head,
+            &cfg.rules.wide_directory,
+            &cfg.rules.long_file,
+            exclude_tests,
+        ),
+        cfg,
+    )
 }
 
 /// Evaluates absolute (`scan` mode) physical layout rules without a semantic provider.
 pub fn scan_layout(snapshot: &SourceSnapshot, policy: &Policy) -> Vec<ArchitectureFinding> {
     let cfg = policy.config();
-    let arch_cfg = cfg.architecture_settings();
-    let mut findings = scan_layout_rules(
-        snapshot,
-        &cfg.rules.wide_directory,
-        &cfg.rules.long_file,
-        arch_cfg.exclude_tests,
-    );
-    findings.retain(|f| !cfg.is_suppressed(&f.rule_id, &f.path, f.line));
-    findings.sort_by(|a, b| {
-        (&a.rule_id, &a.path, a.line, &a.fingerprint).cmp(&(
-            &b.rule_id,
-            &b.path,
-            b.line,
-            &b.fingerprint,
-        ))
-    });
-    findings
+    let exclude_tests = cfg.architecture_settings().exclude_tests;
+    finalize_findings(
+        scan_layout_rules(
+            snapshot,
+            &cfg.rules.wide_directory,
+            &cfg.rules.long_file,
+            exclude_tests,
+        ),
+        cfg,
+    )
 }
 
 fn check_cancelled(cancelled: &AtomicBool) -> AppResult<()> {

@@ -1413,10 +1413,12 @@ max_new_reach_relationships = 0
         &base_decls,
         &base_refs,
         &base_owners,
-        None,
-        false,
-        true,
-        true,
+        crate::architecture::LeakCollectionOptions {
+            decl_graph: None,
+            tangle_insider_compat: false,
+            exclude_tests: true,
+            exclude_generated: true,
+        },
     );
     assert!(base_leaks.is_empty(), "M12 copy getter must not be a leak");
 
@@ -1462,10 +1464,12 @@ max_new_reach_relationships = 0
         &head_decls,
         &head_refs,
         &sticky_owners,
-        Some(&tangle_graph),
-        false, // M14 default policy: tangle does NOT erase leak
-        true,
-        true,
+        crate::architecture::LeakCollectionOptions {
+            decl_graph: Some(&tangle_graph),
+            tangle_insider_compat: false, // M14 default policy: tangle does NOT erase leak
+            exclude_tests: true,
+            exclude_generated: true,
+        },
     );
     let findings = crate::architecture::rules::encapsulation::evaluate_encapsulation_erosion(
         &base_leaks,
@@ -1567,19 +1571,20 @@ mass_growth_limit = 0.08
         total_joined_mass: 1000.0,
     };
     let findings = crate::architecture::rules::tangles::evaluate_tangle_growth(
-        &diff,
-        &g,
-        &g,
-        &decls,
-        &decls,
-        &base_mass,
-        &head_mass,
-        &base_cov,
-        &head_cov,
-        &[],
-        7,
-        rule,
-        8,
+        &crate::architecture::rules::tangles::TangleEvalContext {
+            diff: &diff,
+            base_graph: &g,
+            head_graph: &g,
+            base_declarations: &decls,
+            head_declarations: &decls,
+            base_decl_mass: &base_mass,
+            head_decl_mass: &head_mass,
+            base_mass_cov: &base_cov,
+            head_mass_cov: &head_cov,
+            most_in_mind: 7,
+            rule,
+            max_witnesses: 8,
+        },
     );
     assert_eq!(
         findings.len(),

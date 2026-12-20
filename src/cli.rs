@@ -510,91 +510,23 @@ fn run_check(
         )?;
         let mut report = check_mass(&repository, base, head, &artifact, &config)?;
 
-        let mut arch_exit = None;
-        if arch_requested || config.has_any_architecture_rule() {
+        let arch_exit = if arch_requested || config.has_any_architecture_rule() {
             let trusted_bytes = match policy_bytes {
                 Some(b) => b,
                 None => load_trusted_policy_bytes(&repository, base, explicit_policy)?,
             };
-            let trusted_policy = parse_policy(&trusted_bytes)?;
-            let trusted_cfg = trusted_policy.config();
-
-            let base_snap = repository.capture_full_snapshot(base)?;
-            let head_snap = repository.capture_full_snapshot(head)?;
-
-            // Physical layout rules require no semantic provider.
-            for finding in evaluate_layout(&base_snap, &head_snap, &trusted_policy) {
-                report.findings.push(arch_finding_to_gate_finding(finding));
-            }
-
-            if trusted_cfg.has_any_semantic_rule()
-                || architecture_index.is_some()
-                || !semantic_facts.is_empty()
-            {
-                let Some(arch_idx_path) = architecture_index else {
-                    return Err(Error::invalid(
-                        "architecture check",
-                        "semantic architecture rules are enabled, but --architecture-index was not supplied",
-                    ));
-                };
-                if semantic_facts.is_empty() {
-                    return Err(Error::invalid(
-                        "architecture check",
-                        "semantic architecture rules are enabled, but --semantic-facts was not supplied for --head",
-                    ));
-                }
-
-                let limits = ArchitectureLimits::default();
-                let cancelled = AtomicBool::new(false);
-                let arch_bytes = std::fs::read(arch_idx_path).map_err(|source| Error::Io {
-                    operation: "read architecture index",
-                    path: arch_idx_path.to_path_buf(),
-                    source,
-                })?;
-                let base_arch =
-                    ArchitectureIndex::from_json(&arch_bytes, &trusted_policy, &limits)?;
-
-                let mut head_bundles = Vec::with_capacity(semantic_facts.len());
-                for fact_path in semantic_facts {
-                    let raw_facts = std::fs::read(fact_path).map_err(|source| Error::Io {
-                        operation: "read semantic facts",
-                        path: fact_path.clone(),
-                        source,
-                    })?;
-                    let bundle: SemanticFactBundle = serde_json::from_slice(&raw_facts)
-                        .map_err(|e| Error::invalid("semantic facts JSON", e))?;
-                    head_bundles.push(bundle);
-                }
-
-                let head_structural = build_index(
-                    &head_snap,
-                    &trusted_policy,
-                    &cancelled,
-                    ResourceLimits::default(),
-                )?;
-                let head_arch = build_architecture_index(
-                    &head_snap,
-                    &head_structural,
-                    &trusted_policy,
-                    &head_bundles,
-                    &cancelled,
-                    &limits,
-                )?;
-
-                let arch_report = evaluate_architecture(
-                    &base_arch,
-                    &head_arch,
-                    &ChangeManifest::default(),
-                    &trusted_policy,
-                    &cancelled,
-                    &limits,
-                )?;
-                arch_exit = Some(decide_architecture_exit(&arch_report, &trusted_policy));
-                for finding in arch_report.findings {
-                    report.findings.push(arch_finding_to_gate_finding(finding));
-                }
-            }
-        }
+            run_architecture_check(
+                &repository,
+                base,
+                head,
+                &trusted_bytes,
+                architecture_index,
+                semantic_facts,
+                &mut report,
+            )?
+        } else {
+            None
+        };
 
         Ok((report, arch_exit))
     })();
@@ -617,6 +549,99 @@ fn run_check(
     } else {
         ExitCode::SUCCESS
     }
+}
+
+fn run_architecture_check(
+    repository: &GitRepository,
+    base: &str,
+    head: &str,
+    trusted_bytes: &[u8],
+    architecture_index: Option<&std::path::Path>,
+    semantic_facts: &[PathBuf],
+    report: &mut crate::gate::CheckReport,
+) -> Result<Option<ArchitectureExit>> {
+    let trusted_policy = parse_policy(trusted_bytes)?;
+    let trusted_cfg = trusted_policy.config();
+
+    let base_snap = repository.capture_full_snapshot(base)?;
+    let head_snap = repository.capture_full_snapshot(head)?;
+
+    for finding in evaluate_layout(&base_snap, &head_snap, &trusted_policy) {
+        report.findings.push(arch_finding_to_gate_finding(finding));
+    }
+
+    if !trusted_cfg.has_any_semantic_rule()
+        && architecture_index.is_none()
+        && semantic_facts.is_empty()
+    {
+        return Ok(None);
+    }
+
+    let Some(arch_idx_path) = architecture_index else {
+        return Err(Error::invalid(
+            "architecture check",
+            "semantic architecture rules are enabled, but --architecture-index was not supplied",
+        ));
+    };
+    if semantic_facts.is_empty() {
+        return Err(Error::invalid(
+            "architecture check",
+            "semantic architecture rules are enabled, but --semantic-facts was not supplied for --head",
+        ));
+    }
+
+    let limits = ArchitectureLimits::default();
+    let cancelled = AtomicBool::new(false);
+    let arch_bytes = std::fs::read(arch_idx_path).map_err(|source| Error::Io {
+        operation: "read architecture index",
+        path: arch_idx_path.to_path_buf(),
+        source,
+    })?;
+    let base_arch = ArchitectureIndex::from_json(&arch_bytes, &trusted_policy, &limits)?;
+    let head_bundles = read_semantic_fact_bundles(semantic_facts)?;
+    let head_structural = build_index(
+        &head_snap,
+        &trusted_policy,
+        &cancelled,
+        ResourceLimits::default(),
+    )?;
+    let head_arch = build_architecture_index(
+        &head_snap,
+        &head_structural,
+        &trusted_policy,
+        &head_bundles,
+        &cancelled,
+        &limits,
+    )?;
+
+    let arch_report = evaluate_architecture(
+        &base_arch,
+        &head_arch,
+        &ChangeManifest::default(),
+        &trusted_policy,
+        &cancelled,
+        &limits,
+    )?;
+    let exit = decide_architecture_exit(&arch_report, &trusted_policy);
+    for finding in arch_report.findings {
+        report.findings.push(arch_finding_to_gate_finding(finding));
+    }
+    Ok(Some(exit))
+}
+
+fn read_semantic_fact_bundles(paths: &[PathBuf]) -> Result<Vec<SemanticFactBundle>> {
+    let mut bundles = Vec::with_capacity(paths.len());
+    for path in paths {
+        let raw = std::fs::read(path).map_err(|source| Error::Io {
+            operation: "read semantic facts",
+            path: path.clone(),
+            source,
+        })?;
+        let bundle: SemanticFactBundle =
+            serde_json::from_slice(&raw).map_err(|e| Error::invalid("semantic facts JSON", e))?;
+        bundles.push(bundle);
+    }
+    Ok(bundles)
 }
 
 fn run_semantic(action: SemanticCommand) -> ExitCode {

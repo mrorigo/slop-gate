@@ -34,7 +34,8 @@ pub use index::{
 };
 pub use rules::depth::{ModuleDepthMetrics, compute_module_depth_metrics};
 pub use rules::encapsulation::{
-    AccessLeakKey, AccessLeakKind, classify_behavioral_abstractions, collect_encapsulation_leaks,
+    AccessLeakKey, AccessLeakKind, LeakCollectionOptions, classify_behavioral_abstractions,
+    collect_encapsulation_leaks,
 };
 pub use rules::tangles::{MassJoinCoverage, compute_tangled_mass, join_structural_mass};
 pub use rules::{ArchSeverity, ArchitectureFinding, EvidenceLocation};

@@ -13,8 +13,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::{EntryKind, SourceSnapshot};
 use crate::architecture::{
-    ContextId, Digest, ProjectId, ProviderDescriptor, SemanticFactBundle,
-    compute_snapshot_fingerprint,
+    ContextId, DeclarationId, DeclarationKind, DeclarationRecord, Digest, Language, ModuleId,
+    ModuleRecord, Origin, ProjectId, ProviderDescriptor, SemanticFactBundle, SourceSpan,
+    Visibility, compute_snapshot_fingerprint,
 };
 use crate::error::{AppError, AppResult};
 use crate::path::is_relative_path;
@@ -385,4 +386,91 @@ fn sanitize_label(label: &str) -> String {
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .take(24)
         .collect()
+}
+
+/// Computes a deterministic provider context fingerprint over an ordered list of segments.
+pub(crate) fn provider_context_fingerprint(tag: &[u8], parts: &[&str]) -> Digest {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(tag);
+    for part in parts {
+        hasher.update(b"\0");
+        hasher.update(part.as_bytes());
+    }
+    Digest(hasher.finalize().to_hex().to_string())
+}
+
+/// Ensures every ancestor module referenced by `child_id` exists in `modules_map`.
+pub(crate) fn ensure_parent_modules(
+    modules_map: &mut BTreeMap<ModuleId, ModuleRecord>,
+    child_id: &ModuleId,
+    language: Language,
+    project: &ProjectId,
+    fallback_file: &str,
+) {
+    let mut current = child_id.clone();
+    while let Some(parent_id) = modules_map.get(&current).and_then(|m| m.parent.clone()) {
+        if modules_map.contains_key(&parent_id) {
+            break;
+        }
+        let parent_segments: Vec<String> = parent_id
+            .0
+            .strip_prefix(&format!("{}::", project.0))
+            .unwrap_or(&parent_id.0)
+            .split("::")
+            .map(ToOwned::to_owned)
+            .collect();
+        let grandparent = if parent_segments.len() > 1 {
+            Some(ModuleId(format!(
+                "{}::{}",
+                project.0,
+                parent_segments[..parent_segments.len() - 1].join("::")
+            )))
+        } else {
+            None
+        };
+        modules_map.insert(
+            parent_id.clone(),
+            ModuleRecord {
+                id: parent_id.clone(),
+                language,
+                project: project.clone(),
+                logical_path: parent_segments,
+                parent: grandparent,
+                source_files: vec![fallback_file.to_string()],
+                is_test: false,
+                is_generated: false,
+            },
+        );
+        current = parent_id;
+    }
+}
+
+/// Creates a synthetic [`DeclarationKind::ModuleScope`] declaration for top-level references.
+pub(crate) fn make_module_scope_decl(
+    mod_id: &ModuleId,
+    source_path: &str,
+) -> (DeclarationId, DeclarationRecord) {
+    let scope_id = DeclarationId(format!("{}::<module_scope>", mod_id.0));
+    let record = DeclarationRecord {
+        id: scope_id.clone(),
+        module: mod_id.clone(),
+        kind: DeclarationKind::ModuleScope,
+        name: "<module_scope>".to_string(),
+        qualified_name: scope_id.0.clone(),
+        owner: None,
+        visibility: Visibility::Internal,
+        definition: SourceSpan {
+            path: source_path.to_string(),
+            start: 0,
+            end: 0,
+            start_line: 1,
+            start_col: 1,
+        },
+        body: None,
+        exported: None,
+        forwards_to: None,
+        forwards_field: None,
+        origin: Origin::Source,
+    };
+    (scope_id, record)
 }

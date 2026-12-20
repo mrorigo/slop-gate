@@ -13,9 +13,9 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::api::ApiFinding;
-use crate::architecture::facts::Digest;
-use crate::architecture::graph::DeltaConfidence;
-use crate::config::RuleSeverity;
+use crate::architecture::facts::{Digest, ModuleRecord};
+use crate::architecture::graph::{DeltaConfidence, DirectedGraph, ModuleProjectionKind};
+use crate::config::{GateConfig, RuleSeverity};
 
 /// Severity of an architectural finding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -116,4 +116,126 @@ pub(crate) fn stable_finding_fingerprint(rule_id: &str, parts: &[&str]) -> Strin
         buf.extend_from_slice(part.as_bytes());
     }
     Digest::of_bytes(&buf).0
+}
+
+/// Maps each module ID to its primary source file path for finding locations.
+pub(crate) fn module_file_map(modules: &[ModuleRecord]) -> BTreeMap<&str, &str> {
+    modules
+        .iter()
+        .filter_map(|m| {
+            m.source_files
+                .first()
+                .map(|f| (m.id.0.as_str(), f.as_str()))
+        })
+        .collect()
+}
+
+/// Builds the common `context` and `projection` property map for module-graph findings.
+pub(crate) fn module_graph_props(
+    context: &str,
+    projection: ModuleProjectionKind,
+) -> BTreeMap<String, String> {
+    let mut props = BTreeMap::new();
+    props.insert("context".to_string(), context.to_string());
+    props.insert(
+        "projection".to_string(),
+        match projection {
+            ModuleProjectionKind::Knowledge => "knowledge".to_string(),
+            ModuleProjectionKind::Runtime => "runtime".to_string(),
+        },
+    );
+    props
+}
+
+/// Filters suppressed findings and sorts deterministically by `(rule_id, path, line, fingerprint)`.
+pub(crate) fn finalize_findings(
+    mut findings: Vec<ArchitectureFinding>,
+    cfg: &GateConfig,
+) -> Vec<ArchitectureFinding> {
+    findings.retain(|f| !cfg.is_suppressed(&f.rule_id, &f.path, f.line));
+    findings.sort_by(|a, b| {
+        (&a.rule_id, &a.path, a.line, &a.fingerprint).cmp(&(
+            &b.rule_id,
+            &b.path,
+            b.line,
+            &b.fingerprint,
+        ))
+    });
+    findings
+}
+
+/// Returns the lexicographically smallest directed edge inside `comp_set`, if any.
+pub(crate) fn first_internal_edge(
+    comp: &[String],
+    comp_set: &std::collections::BTreeSet<String>,
+    graph: &DirectedGraph,
+) -> Option<(String, String)> {
+    comp.iter().find_map(|u| {
+        graph.adjacency.get(u).and_then(|targets| {
+            targets
+                .keys()
+                .find(|v| comp_set.contains(*v))
+                .map(|v| (u.clone(), v.clone()))
+        })
+    })
+}
+
+/// Selects primary location and bounded witness `related_locations` for a cycle or tangle finding.
+pub(crate) fn select_witness_locations(
+    primary_edge: Option<&(String, String)>,
+    witness: Option<&[String]>,
+    graph: &DirectedGraph,
+    fallback_loc: impl Fn(&str) -> Option<(String, usize)>,
+    default_path: &str,
+    max_witnesses: usize,
+) -> (String, usize, Vec<EvidenceLocation>) {
+    let mut primary_path = String::new();
+    let mut primary_line = 1usize;
+
+    if let Some((u, v)) = primary_edge {
+        if let Some(site) = graph
+            .adjacency
+            .get(u)
+            .and_then(|t| t.get(v))
+            .and_then(|sites| sites.first())
+        {
+            primary_path = site.path.clone();
+            primary_line = site.start_line as usize;
+        } else if let Some((path, line)) = fallback_loc(u) {
+            primary_path = path;
+            primary_line = line;
+        }
+    }
+
+    let mut related = Vec::new();
+    if let Some(path) = witness {
+        for pair in path.windows(2) {
+            if related.len() >= max_witnesses {
+                break;
+            }
+            let (u, v) = (&pair[0], &pair[1]);
+            if let Some(site) = graph
+                .adjacency
+                .get(u)
+                .and_then(|t| t.get(v))
+                .and_then(|sites| sites.first())
+            {
+                if primary_path.is_empty() {
+                    primary_path = site.path.clone();
+                    primary_line = site.start_line as usize;
+                } else if site.path != primary_path || site.start_line as usize != primary_line {
+                    related.push(EvidenceLocation {
+                        path: site.path.clone(),
+                        line: site.start_line as usize,
+                        label: format!("{u} -> {v}"),
+                    });
+                }
+            }
+        }
+    }
+
+    if primary_path.is_empty() {
+        primary_path = default_path.to_string();
+    }
+    (primary_path, primary_line, related)
 }

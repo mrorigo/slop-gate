@@ -1,12 +1,11 @@
 // Rust guideline compliant 2026-12-20
 //! `module-coupling-growth` differential and absolute rule evaluation.
 
-use std::collections::BTreeMap;
-
 use crate::architecture::facts::ModuleRecord;
 use crate::architecture::graph::{DeltaConfidence, DirectedGraph, GraphDiff, ModuleProjectionKind};
 use crate::architecture::rules::{
-    ArchSeverity, ArchitectureFinding, EvidenceLocation, stable_finding_fingerprint,
+    ArchSeverity, ArchitectureFinding, EvidenceLocation, module_file_map, module_graph_props,
+    stable_finding_fingerprint,
 };
 use crate::config::ModuleCouplingGrowthRule;
 
@@ -29,14 +28,7 @@ pub(crate) fn evaluate_module_coupling_growth(
         return Vec::new();
     };
 
-    let mod_file_map: BTreeMap<&str, &str> = head_modules
-        .iter()
-        .filter_map(|m| {
-            m.source_files
-                .first()
-                .map(|f| (m.id.0.as_str(), f.as_str()))
-        })
-        .collect();
+    let mod_file_map = module_file_map(head_modules);
 
     let mut findings = Vec::new();
     for delta in &diff.coupling_deltas {
@@ -73,15 +65,7 @@ pub(crate) fn evaluate_module_coupling_growth(
         }
 
         let added_joined = delta.added_outgoing.join(", ");
-        let mut props = BTreeMap::new();
-        props.insert("context".to_string(), diff.context.0.clone());
-        props.insert(
-            "projection".to_string(),
-            match projection {
-                ModuleProjectionKind::Knowledge => "knowledge".to_string(),
-                ModuleProjectionKind::Runtime => "runtime".to_string(),
-            },
-        );
+        let mut props = module_graph_props(&diff.context.0, projection);
         props.insert("module".to_string(), delta.vertex.clone());
         props.insert("base_outgoing".to_string(), delta.base_outgoing.to_string());
         props.insert("head_outgoing".to_string(), delta.head_outgoing.to_string());
@@ -134,14 +118,7 @@ pub(crate) fn scan_module_coupling(
     let Some(severity) = ArchSeverity::from_rule_severity(rule.severity) else {
         return Vec::new();
     };
-    let mod_file_map: BTreeMap<&str, &str> = modules
-        .iter()
-        .filter_map(|m| {
-            m.source_files
-                .first()
-                .map(|f| (m.id.0.as_str(), f.as_str()))
-        })
-        .collect();
+    let mod_file_map = module_file_map(modules);
 
     let mut findings = Vec::new();
     for (vertex, targets) in &graph.adjacency {
@@ -153,15 +130,7 @@ pub(crate) fn scan_module_coupling(
             .copied()
             .unwrap_or("<module>")
             .to_string();
-        let mut props = BTreeMap::new();
-        props.insert("context".to_string(), graph.context.0.clone());
-        props.insert(
-            "projection".to_string(),
-            match projection {
-                ModuleProjectionKind::Knowledge => "knowledge".to_string(),
-                ModuleProjectionKind::Runtime => "runtime".to_string(),
-            },
-        );
+        let mut props = module_graph_props(&graph.context.0, projection);
         props.insert("module".to_string(), vertex.clone());
         props.insert("outgoing".to_string(), targets.len().to_string());
         props.insert("max_outgoing".to_string(), rule.max_outgoing.to_string());

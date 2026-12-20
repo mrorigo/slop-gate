@@ -260,6 +260,20 @@ impl DirectedGraph {
 ///
 /// # Returns
 /// A map from [`ContextId`] to its projected sibling-module [`DirectedGraph`].
+/// Filters modules according to trusted `exclude_tests` and `exclude_generated` flags.
+pub(crate) fn active_module_map(
+    modules: &[ModuleRecord],
+    exclude_tests: bool,
+    exclude_generated: bool,
+) -> BTreeMap<&ModuleId, &ModuleRecord> {
+    modules
+        .iter()
+        .filter(|m| (!exclude_tests || !m.is_test) && (!exclude_generated || !m.is_generated))
+        .map(|m| (&m.id, m))
+        .collect()
+}
+
+/// Projects validated modules, declarations, and references into per-context sibling module graphs.
 pub fn project_sibling_module_graphs(
     modules: &[ModuleRecord],
     declarations: &[DeclarationRecord],
@@ -268,11 +282,7 @@ pub fn project_sibling_module_graphs(
     exclude_tests: bool,
     exclude_generated: bool,
 ) -> BTreeMap<ContextId, DirectedGraph> {
-    let mod_map: BTreeMap<&ModuleId, &ModuleRecord> = modules
-        .iter()
-        .filter(|m| (!exclude_tests || !m.is_test) && (!exclude_generated || !m.is_generated))
-        .map(|m| (&m.id, m))
-        .collect();
+    let mod_map = active_module_map(modules, exclude_tests, exclude_generated);
 
     let decl_to_mod: BTreeMap<&DeclarationId, &ModuleId> = declarations
         .iter()

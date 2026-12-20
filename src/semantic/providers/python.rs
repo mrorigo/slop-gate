@@ -10,7 +10,7 @@ use crate::architecture::{Capability, Digest, Language, ProviderDescriptor, Sema
 use crate::error::{AppError, AppResult};
 use crate::semantic::host::{
     CommandSpec, HostCommandRunner, MaterializedSnapshot, SemanticProvider, SemanticRequest,
-    SystemCommandRunner, read_bounded_file,
+    SystemCommandRunner, provider_context_fingerprint, read_bounded_file,
 };
 use crate::semantic::scip::{ScipImportLimits, ScipProvenanceEnvelope, import_scip_bytes};
 
@@ -62,16 +62,15 @@ impl<R: HostCommandRunner> PyreflyScipProvider<R> {
     }
 
     fn context_fingerprint(&self, request: &SemanticRequest) -> Digest {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(b"pyrefly-scip-v1\0");
-        hasher.update(self.config.version.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(self.config.python_version.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(self.config.python_platform.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(request.context.0.as_bytes());
-        Digest(hasher.finalize().to_hex().to_string())
+        provider_context_fingerprint(
+            b"pyrefly-scip-v1",
+            &[
+                &self.config.version,
+                &self.config.python_version,
+                &self.config.python_platform,
+                &request.context.0,
+            ],
+        )
     }
 }
 
