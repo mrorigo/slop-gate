@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Slop Gate is a deterministic multi-language code-quality gate for code that is getting larger, more complex, or suspiciously similar.">
+  <meta name="description" content="Slop Gate is a deterministic multi-language code-quality and semantic architecture gate for Rust, Python, and TypeScript.">
   <meta name="theme-color" content="#10110f">
   <title>Slop Gate — Keep the slop out</title>
   <style>
@@ -221,37 +221,38 @@
   <header>
     <nav class="shell nav" aria-label="Main navigation">
       <a class="brand" href="#top" aria-label="Slop Gate home"><span class="brand-mark" aria-hidden="true"><span>SG</span></span><span>slop-gate</span></a>
-      <div class="nav-links"><span class="nav-status"><i></i> gate status: armed</span><a href="https://github.com/mrorigo/slop-gate">GitHub ↗</a><a class="nav-cta" href="https://crates.io/crates/slop-gate">Install</a></div>
+      <div class="nav-links"><span class="nav-status"><i></i> gate status: armed</span><a href="https://github.com/mrorigo/slop-gate/blob/main/docs/user/index.md">Docs</a><a href="https://github.com/mrorigo/slop-gate">GitHub ↗</a><a class="nav-cta" href="https://crates.io/crates/slop-gate">Install</a></div>
     </nav>
   </header>
 
   <main id="top" class="hero-console">
     <div class="scanline" aria-hidden="true"></div>
-    <div class="console-label label-a">SG / 0.7.0</div>
+    <div class="console-label label-a">SG / 0.8.0</div>
     <div class="console-label label-b">RUST / PYTHON / TYPESCRIPT</div>
-    <div class="console-label label-c">NO MODELS<br>NO NETWORK</div>
+    <div class="console-label label-c">RUST-ANALYZER · TSRS · PYREFLY<br>NO MODELS · NO NETWORK</div>
     <div class="hero-copy-block">
-      <p class="eyebrow">A code-quality gate with a suspicion reflex</p>
+      <p class="eyebrow">Structural &amp; semantic architecture gate</p>
       <h1>Code<br><span>under</span><br>oath.</h1>
-      <p class="hero-copy">Slop Gate checks what changed, finds what does not belong, and leaves you with evidence.</p>
+      <p class="hero-copy">Slop Gate checks what changed—complexity, clones, cycles, and architectural erosion—and leaves you with evidence.</p>
       <div class="hero-actions"><a class="button" href="https://crates.io/crates/slop-gate">Start scanning&nbsp; →</a><a class="button secondary" href="https://github.com/mrorigo/slop-gate">Read the source&nbsp; ↗</a></div>
     </div>
 
-    <div class="radar" aria-label="Slop Gate scans for complexity, clones, unsafe code, and dependency growth">
+    <div class="radar" aria-label="Slop Gate scans for function mass, near-clones, module cycles, and declaration tangles">
       <div class="radar-ring ring-one"></div><div class="radar-ring ring-two"></div><div class="radar-ring ring-three"></div><div class="radar-cross cross-x"></div><div class="radar-cross cross-y"></div><div class="radar-sweep"></div><div class="radar-dot dot-one"></div><div class="radar-dot dot-two"></div><div class="radar-dot dot-three"></div><div class="radar-core">SG</div>
-      <span class="radar-tag tag-top">MASS</span><span class="radar-tag tag-right">CLONES</span><span class="radar-tag tag-bottom">UNSAFE</span><span class="radar-tag tag-left">DEPS</span>
+      <span class="radar-tag tag-top">CYCLES</span><span class="radar-tag tag-right">CLONES</span><span class="radar-tag tag-bottom">MASS</span><span class="radar-tag tag-left">DEPTH</span>
     </div>
 
-    <aside class="evidence" aria-label="Example scan output">
-      <div class="evidence-head"><span>LIVE EVIDENCE</span><span>HEAD → WORKTREE</span></div>
-      <div class="evidence-command"><b>$</b> slop-gate scan --working-tree</div>
-      <div class="evidence-row"><strong>01</strong><span>near-clone</span><code>0.96</code></div>
-      <div class="evidence-row"><strong>02</strong><span>function-mass</span><code>+65.57</code></div>
-      <div class="evidence-row"><strong>03</strong><span>lint-suppression</span><code>new</code></div>
-      <div class="evidence-foot"><span>3 signals / 0 excuses</span><i></i></div>
+    <aside class="evidence" aria-label="Example gate output">
+      <div class="evidence-head"><span>LIVE EVIDENCE</span><span>BASE → HEAD</span></div>
+      <div class="evidence-command"><b>$</b> slop-gate check --architecture-index</div>
+      <div class="evidence-row"><strong>01</strong><span>module-cycle-growth</span><code>git ↔ api</code></div>
+      <div class="evidence-row"><strong>02</strong><span>near-clone</span><code>block · 0.96</code></div>
+      <div class="evidence-row"><strong>03</strong><span>module-depth-erosion</span><code>W 5→7</code></div>
+      <div class="evidence-row"><strong>04</strong><span>function-mass</span><code>+65.57</code></div>
+      <div class="evidence-foot"><span>4 signals / 0 excuses</span><i></i></div>
     </aside>
 
-    <div class="hero-bottom"><span>Built in Rust. Runs where your code runs.</span><span>Scroll not required <b>↗</b></span></div>
+    <div class="hero-bottom"><span>Native Rust. Zero Node. Zero Python runtime.</span><span>Scroll not required <b>↗</b></span></div>
   </main>
 
   <script>

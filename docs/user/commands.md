@@ -45,10 +45,73 @@ Required options:
 - `--index`: baseline artifact path.
 - `--format`: `human` (default), `json`, or `sarif`.
 
+Optional architecture options:
+
+- `--architecture-index PATH`: trusted baseline `ArchitectureIndex` sidecar v1 built for `--base`.
+- `--semantic-facts PATH`: candidate `SemanticFactBundle` JSON file(s) built for `--head` (repeatable).
+- `--policy PATH`: explicit trusted policy file overriding `.slop-gate.toml`.
+
+When architecture rules or flags are active, `check` loads policy from `--policy` or `.slop-gate.toml` at `--base` (never from an untrusted candidate working tree). If only physical layout rules (`wide-directory`, `long-file`) are enabled, no semantic facts are required.
+
 The artifact must match the resolved base commit, analyzer version, and active
 policy. `check` evaluates changed Rust, Python, and TypeScript files. It also
-checks relevant Cargo manifest changes. See [Rules](rules.md) and [Results and
-CI](results-and-ci.md).
+checks relevant Cargo manifest changes. See [Rules](rules.md), [Semantic
+architecture](semantic-architecture.md), and [Results and CI](results-and-ci.md).
+
+## `semantic`
+
+Collect or import canonical `SemanticFactBundle` JSON bound to an immutable Git revision.
+
+### `semantic export`
+
+Invoke an explicitly pinned native provider (`rust-analyzer`, `tsrs`, or `pyrefly`):
+
+```sh
+slop-gate semantic export --ref "$BASE_SHA" \
+  --provider pyrefly --executable /opt/tools/pyrefly --provider-version 1.5.3 \
+  --project app --output base.py.facts.json
+```
+
+Key options:
+
+- `--ref REV`: immutable Git revision to capture and analyze.
+- `--provider rust-analyzer | pyrefly | tsrs`: native provider to run.
+- `--executable PATH`: trusted path to the pinned provider binary.
+- `--provider-version VERSION`: pinned version label recorded in provenance.
+- `--project ID` / `--context ID`: logical project and build context identifiers.
+- `--isolated-sandbox`: required for `rust-analyzer` (attests the process runs inside an isolated no-network, no-secret sandbox).
+- `--python-version VER` / `--python-platform PLAT`: explicit offline environment passed to Pyrefly (`--skip-interpreter-query` is always enforced).
+- `--output PATH`: destination path written atomically.
+
+### `semantic import-scip`
+
+Normalize a pre-generated `.scip` Protobuf file against an immutable Git revision:
+
+```sh
+slop-gate semantic import-scip --ref "$BASE_SHA" --scip rust.scip \
+  --language rust --project app --output base.rs.facts.json
+```
+
+Options: `--ref`, `--scip`, `--language rust | python | typescript`, `--project`, `--context`, and `--output`.
+
+## `arch-index`
+
+Build an independent, content-hashed `ArchitectureIndex` sidecar v1 from one or more canonical semantic fact bundles:
+
+```sh
+slop-gate arch-index --ref "$BASE_SHA" \
+  --facts base.rs.facts.json --facts base.py.facts.json \
+  --output .slop-gate/main.arch.json
+```
+
+Options:
+
+- `--ref REV`: Git revision to index.
+- `--facts PATH`: canonical `SemanticFactBundle` JSON file(s) produced for `--ref` (repeatable).
+- `--policy PATH`: optional explicit trusted policy file; defaults to `.slop-gate.toml` at `--ref`.
+- `--output PATH`: destination path written atomically.
+
+See [Semantic architecture](semantic-architecture.md).
 
 ## `scan`
 

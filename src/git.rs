@@ -123,6 +123,110 @@ impl GitRepository {
         self.run_git(&["show", &specification])
     }
 
+    /// Reads raw bytes for a blob from a revision, returning `None` if absent.
+    pub(crate) fn read_optional_blob_bytes(
+        &self,
+        revision: &str,
+        path: &str,
+    ) -> Result<Option<Vec<u8>>> {
+        if !is_relative_path(path) {
+            return Err(Error::invalid("Git path", format!("{path:?}")));
+        }
+        let specification = format!("{revision}:{path}");
+        let output = self.runner.run(&self.root, &["show", &specification])?;
+        if output.status.success() {
+            return Ok(Some(output.stdout));
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("exists on disk, but not in")
+            || stderr.contains("does not exist in")
+            || stderr.contains("path '")
+        {
+            return Ok(None);
+        }
+        Err(Error::Git {
+            operation: "show",
+            detail: stderr.trim().to_string(),
+        })
+    }
+
+    /// Captures a complete immutable [`crate::api::SourceSnapshot`] for `revision`,
+    /// including source files, manifests/configs, file modes, symlinks, and submodules.
+    pub(crate) fn capture_full_snapshot(
+        &self,
+        revision: &str,
+    ) -> Result<crate::api::SourceSnapshot> {
+        let oid = self.resolve_revision(revision)?;
+        let output = self
+            .runner
+            .run(&self.root, &["ls-tree", "-r", "-z", &oid])?;
+        if !output.status.success() {
+            return Err(Error::Git {
+                operation: "ls-tree",
+                detail: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            });
+        }
+
+        let mut entries = Vec::new();
+        for record in output.stdout.split(|&b| b == 0) {
+            if record.is_empty() {
+                continue;
+            }
+            let Some(tab_pos) = record.iter().position(|&b| b == b'\t') else {
+                continue;
+            };
+            let meta = std::str::from_utf8(&record[..tab_pos]).map_err(|e| Error::Utf8 {
+                subject: "git ls-tree metadata",
+                detail: e.to_string(),
+            })?;
+            let path = std::str::from_utf8(&record[tab_pos + 1..])
+                .map_err(|e| Error::Utf8 {
+                    subject: "git ls-tree path",
+                    detail: e.to_string(),
+                })?
+                .to_string();
+            let mut parts = meta.split_whitespace();
+            let mode_str = parts.next().unwrap_or("100644");
+            let obj_type = parts.next().unwrap_or("blob");
+            let obj_hash = parts.next().unwrap_or("");
+            let mode = u32::from_str_radix(mode_str, 8).unwrap_or(0o100644);
+
+            let (kind, bytes) = match (mode, obj_type) {
+                (0o160000, _) | (_, "commit") => (
+                    crate::api::EntryKind::Submodule,
+                    obj_hash.as_bytes().to_vec(),
+                ),
+                (0o120000, _) => {
+                    let blob = self.read_blob_bytes_by_oid(obj_hash)?;
+                    (crate::api::EntryKind::Symlink, blob)
+                }
+                _ => {
+                    let blob = self.read_blob_bytes_by_oid(obj_hash)?;
+                    (crate::api::EntryKind::File, blob)
+                }
+            };
+            entries.push(crate::api::SnapshotEntry {
+                path,
+                kind,
+                mode,
+                bytes,
+            });
+        }
+
+        Ok(crate::api::SourceSnapshot { id: oid, entries })
+    }
+
+    fn read_blob_bytes_by_oid(&self, oid: &str) -> Result<Vec<u8>> {
+        let output = self.runner.run(&self.root, &["cat-file", "blob", oid])?;
+        if !output.status.success() {
+            return Err(Error::Git {
+                operation: "cat-file",
+                detail: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            });
+        }
+        Ok(output.stdout)
+    }
+
     /// Lists supported source files visible in the working tree.
     pub(crate) fn working_tree_source_files(&self, include_ignored: bool) -> Result<Vec<String>> {
         let mut paths = self

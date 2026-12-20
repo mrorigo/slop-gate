@@ -17,10 +17,58 @@ const CONFIG_VERSION: u32 = 1;
 pub(crate) struct GateConfig {
     #[serde(default = "default_version")]
     version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) architecture: Option<ArchitectureConfig>,
     #[serde(default)]
     pub(crate) rules: Rules,
     #[serde(default)]
     suppressions: Vec<Suppression>,
+}
+
+/// Global settings for semantic architecture rules.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ArchitectureConfig {
+    #[serde(default)]
+    pub(crate) projection: ArchitectureProjection,
+    #[serde(default = "default_true")]
+    pub(crate) exclude_tests: bool,
+    #[serde(default = "default_true")]
+    pub(crate) exclude_generated: bool,
+    #[serde(default = "default_most_in_mind")]
+    pub(crate) most_in_mind: usize,
+    #[serde(default)]
+    pub(crate) incomplete_warning: IncompleteWarningMode,
+}
+
+impl Default for ArchitectureConfig {
+    fn default() -> Self {
+        Self {
+            projection: ArchitectureProjection::Knowledge,
+            exclude_tests: true,
+            exclude_generated: true,
+            most_in_mind: default_most_in_mind(),
+            incomplete_warning: IncompleteWarningMode::Report,
+        }
+    }
+}
+
+/// Module graph projection mode in policy configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ArchitectureProjection {
+    #[default]
+    Knowledge,
+    Runtime,
+}
+
+/// Policy behavior when a warning-only architecture rule has incomplete coverage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum IncompleteWarningMode {
+    #[default]
+    Report,
+    Fail,
 }
 
 /// Per-rule thresholds and severities.
@@ -39,6 +87,222 @@ pub(crate) struct Rules {
     pub(crate) dependency_surface: DependencySurfaceRule,
     #[serde(default)]
     pub(crate) structural_erosion: StructuralErosionRule,
+    #[serde(default, skip_serializing_if = "ModuleCycleGrowthRule::is_default")]
+    pub(crate) module_cycle_growth: ModuleCycleGrowthRule,
+    #[serde(default, skip_serializing_if = "ModuleCouplingGrowthRule::is_default")]
+    pub(crate) module_coupling_growth: ModuleCouplingGrowthRule,
+    #[serde(default, skip_serializing_if = "TangleGrowthRule::is_default")]
+    pub(crate) tangle_growth: TangleGrowthRule,
+    #[serde(default, skip_serializing_if = "ModuleDepthErosionRule::is_default")]
+    pub(crate) module_depth_erosion: ModuleDepthErosionRule,
+    #[serde(default, skip_serializing_if = "EncapsulationErosionRule::is_default")]
+    pub(crate) encapsulation_erosion: EncapsulationErosionRule,
+    #[serde(default, skip_serializing_if = "WideDirectoryRule::is_default")]
+    pub(crate) wide_directory: WideDirectoryRule,
+    #[serde(default, skip_serializing_if = "LongFileRule::is_default")]
+    pub(crate) long_file: LongFileRule,
+}
+
+/// Module cycle growth rule policy (defaults OFF).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ModuleCycleGrowthRule {
+    #[serde(default = "default_off")]
+    pub(crate) severity: RuleSeverity,
+    #[serde(default)]
+    pub(crate) max_new_mutual_pairs: u64,
+    #[serde(default)]
+    pub(crate) max_new_internal_edges: usize,
+}
+
+impl Default for ModuleCycleGrowthRule {
+    fn default() -> Self {
+        Self {
+            severity: RuleSeverity::Off,
+            max_new_mutual_pairs: 0,
+            max_new_internal_edges: 0,
+        }
+    }
+}
+
+impl ModuleCycleGrowthRule {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Module coupling growth rule policy (defaults OFF).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ModuleCouplingGrowthRule {
+    #[serde(default = "default_off")]
+    pub(crate) severity: RuleSeverity,
+    #[serde(default = "default_max_new_edges_per_module")]
+    pub(crate) max_new_edges_per_module: usize,
+    #[serde(default = "default_max_outgoing")]
+    pub(crate) max_outgoing: usize,
+    #[serde(default)]
+    pub(crate) report_fan_in: bool,
+}
+
+impl Default for ModuleCouplingGrowthRule {
+    fn default() -> Self {
+        Self {
+            severity: RuleSeverity::Off,
+            max_new_edges_per_module: default_max_new_edges_per_module(),
+            max_outgoing: default_max_outgoing(),
+            report_fan_in: false,
+        }
+    }
+}
+
+impl ModuleCouplingGrowthRule {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Declaration tangle growth rule policy (defaults OFF).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TangleGrowthRule {
+    #[serde(default = "default_off")]
+    pub(crate) severity: RuleSeverity,
+    #[serde(default)]
+    pub(crate) max_new_mutual_pairs: u64,
+    #[serde(default = "default_mass_growth_limit")]
+    pub(crate) mass_growth_limit: f64,
+    #[serde(default = "default_erosion_delta_limit")]
+    pub(crate) ratio_growth_limit: f64,
+}
+
+impl Default for TangleGrowthRule {
+    fn default() -> Self {
+        Self {
+            severity: RuleSeverity::Off,
+            max_new_mutual_pairs: 0,
+            mass_growth_limit: default_mass_growth_limit(),
+            ratio_growth_limit: default_erosion_delta_limit(),
+        }
+    }
+}
+
+impl TangleGrowthRule {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Module depth erosion rule policy (defaults OFF).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ModuleDepthErosionRule {
+    #[serde(default = "default_off")]
+    pub(crate) severity: RuleSeverity,
+    #[serde(default = "default_max_interface_growth")]
+    pub(crate) max_interface_growth: f64,
+    #[serde(default = "default_min_new_operations")]
+    pub(crate) min_new_operations: usize,
+    #[serde(default = "default_max_depth_decline")]
+    pub(crate) max_depth_decline: f64,
+}
+
+impl Default for ModuleDepthErosionRule {
+    fn default() -> Self {
+        Self {
+            severity: RuleSeverity::Off,
+            max_interface_growth: default_max_interface_growth(),
+            min_new_operations: default_min_new_operations(),
+            max_depth_decline: default_max_depth_decline(),
+        }
+    }
+}
+
+impl ModuleDepthErosionRule {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Encapsulation erosion rule policy (defaults OFF).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EncapsulationErosionRule {
+    #[serde(default = "default_off")]
+    pub(crate) severity: RuleSeverity,
+    #[serde(default)]
+    pub(crate) max_new_external_writers: usize,
+    #[serde(default)]
+    pub(crate) max_new_reach_relationships: usize,
+    #[serde(default)]
+    pub(crate) tangle_insider_compat: bool,
+}
+
+impl Default for EncapsulationErosionRule {
+    fn default() -> Self {
+        Self {
+            severity: RuleSeverity::Off,
+            max_new_external_writers: 0,
+            max_new_reach_relationships: 0,
+            tangle_insider_compat: false,
+        }
+    }
+}
+
+impl EncapsulationErosionRule {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Wide directory physical layout rule policy (defaults OFF).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WideDirectoryRule {
+    #[serde(default = "default_off")]
+    pub(crate) severity: RuleSeverity,
+    #[serde(default = "default_max_children")]
+    pub(crate) max_children: usize,
+}
+
+impl Default for WideDirectoryRule {
+    fn default() -> Self {
+        Self {
+            severity: RuleSeverity::Off,
+            max_children: default_max_children(),
+        }
+    }
+}
+
+impl WideDirectoryRule {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Long file physical layout rule policy (defaults OFF).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LongFileRule {
+    #[serde(default = "default_off")]
+    pub(crate) severity: RuleSeverity,
+    #[serde(default = "default_max_lines")]
+    pub(crate) max_lines: usize,
+}
+
+impl Default for LongFileRule {
+    fn default() -> Self {
+        Self {
+            severity: RuleSeverity::Off,
+            max_lines: default_max_lines(),
+        }
+    }
+}
+
+impl LongFileRule {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// Lint-suppression growth policy.
@@ -160,6 +424,7 @@ impl Default for GateConfig {
     fn default() -> Self {
         Self {
             version: CONFIG_VERSION,
+            architecture: None,
             rules: Rules::default(),
             suppressions: Vec::new(),
         }
@@ -264,6 +529,27 @@ impl GateConfig {
         Ok(blake3::hash(&encoded).to_hex().to_string())
     }
 
+    /// Returns effective architecture settings (explicit or defaults).
+    pub(crate) fn architecture_settings(&self) -> ArchitectureConfig {
+        self.architecture.clone().unwrap_or_default()
+    }
+
+    /// Returns whether any semantic or physical layout architecture rule is enabled.
+    pub(crate) fn has_any_architecture_rule(&self) -> bool {
+        self.has_any_semantic_rule()
+            || self.rules.wide_directory.severity != RuleSeverity::Off
+            || self.rules.long_file.severity != RuleSeverity::Off
+    }
+
+    /// Returns whether any semantic-provider-backed architecture rule is enabled.
+    pub(crate) fn has_any_semantic_rule(&self) -> bool {
+        self.rules.module_cycle_growth.severity != RuleSeverity::Off
+            || self.rules.module_coupling_growth.severity != RuleSeverity::Off
+            || self.rules.tangle_growth.severity != RuleSeverity::Off
+            || self.rules.module_depth_erosion.severity != RuleSeverity::Off
+            || self.rules.encapsulation_erosion.severity != RuleSeverity::Off
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
         if self.version != CONFIG_VERSION {
             return Err(Error::invalid(
@@ -274,6 +560,7 @@ impl GateConfig {
         validate_function_mass(&self.rules.function_mass)?;
         validate_near_clone(&self.rules.near_clone)?;
         validate_structural_erosion(&self.rules.structural_erosion)?;
+        validate_architecture_config(self)?;
         validate_suppressions(&self.suppressions)
     }
 }
@@ -355,6 +642,49 @@ fn validate_structural_erosion(rule: &StructuralErosionRule) -> Result<()> {
     Ok(())
 }
 
+fn validate_architecture_config(config: &GateConfig) -> Result<()> {
+    if let Some(arch) = &config.architecture
+        && arch.most_in_mind == 0
+    {
+        return Err(Error::invalid(
+            "architecture.most_in_mind",
+            "must be at least 1",
+        ));
+    }
+    let tangle = &config.rules.tangle_growth;
+    if !tangle.mass_growth_limit.is_finite()
+        || tangle.mass_growth_limit < 0.0
+        || !tangle.ratio_growth_limit.is_finite()
+        || !(0.0..=1.0).contains(&tangle.ratio_growth_limit)
+    {
+        return Err(Error::invalid(
+            "tangle-growth thresholds",
+            "mass_growth_limit must be finite non-negative and ratio_growth_limit within 0.0..=1.0",
+        ));
+    }
+    let depth = &config.rules.module_depth_erosion;
+    if !depth.max_interface_growth.is_finite()
+        || depth.max_interface_growth < 0.0
+        || !depth.max_depth_decline.is_finite()
+        || !(0.0..=1.0).contains(&depth.max_depth_decline)
+    {
+        return Err(Error::invalid(
+            "module-depth-erosion thresholds",
+            "max_interface_growth must be finite non-negative and max_depth_decline within 0.0..=1.0",
+        ));
+    }
+    if config.rules.wide_directory.max_children == 0 {
+        return Err(Error::invalid(
+            "wide-directory.max_children",
+            "must be at least 1",
+        ));
+    }
+    if config.rules.long_file.max_lines == 0 {
+        return Err(Error::invalid("long-file.max_lines", "must be at least 1"));
+    }
+    Ok(())
+}
+
 /// Validates configured suppressions.
 ///
 /// # Arguments
@@ -375,6 +705,13 @@ fn validate_suppressions(suppressions: &[Suppression]) -> Result<()> {
                 | "unsafe-surface-growth"
                 | "dependency-surface-growth"
                 | "structural-erosion"
+                | "module-cycle-growth"
+                | "module-coupling-growth"
+                | "tangle-growth"
+                | "module-depth-erosion"
+                | "encapsulation-erosion"
+                | "wide-directory"
+                | "long-file"
         ) || !is_relative_path(&suppression.path)
             || suppression.reason.trim().is_empty()
             || suppression.line == Some(0)
@@ -386,6 +723,34 @@ fn validate_suppressions(suppressions: &[Suppression]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn default_off() -> RuleSeverity {
+    RuleSeverity::Off
+}
+fn default_most_in_mind() -> usize {
+    7
+}
+fn default_max_new_edges_per_module() -> usize {
+    3
+}
+fn default_max_outgoing() -> usize {
+    12
+}
+fn default_max_interface_growth() -> f64 {
+    0.20
+}
+fn default_min_new_operations() -> usize {
+    2
+}
+fn default_max_depth_decline() -> f64 {
+    0.15
+}
+fn default_max_children() -> usize {
+    15
+}
+fn default_max_lines() -> usize {
+    2000
 }
 
 fn default_version() -> u32 {

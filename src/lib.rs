@@ -6,6 +6,7 @@
 
 pub mod analysis;
 pub mod api;
+pub mod architecture;
 pub mod cli;
 mod config;
 mod diff;
@@ -14,5 +15,6 @@ mod gate;
 mod git;
 mod path;
 mod sarif;
+pub mod semantic;
 
 pub use error::{AppError, AppResult};

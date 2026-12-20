@@ -61,6 +61,34 @@ Measures concentration of Rust function mass in functions whose cyclomatic compl
 
 The erosion ratio is high-complexity Rust function mass divided by total Rust function mass. Findings include the breaches, base and head measurements, and top changed contributors. The level condition can reflect older code, so review contributors and history before attributing all erosion to the current change. Use `history` to compare measurements across commits.
 
+## Architectural & physical layout rules (opt-in)
+
+All rules below default to `off`. Semantic rules require canonical facts from a native provider (`rust-analyzer`, `tsrs`, or `pyrefly`); layout rules operate directly on snapshots with no external provider. See [Semantic architecture](semantic-architecture.md).
+
+### `module-cycle-growth`
+
+Compares sibling-module strongly connected components (projected under each pair's least common ancestor, respecting `knowledge` vs `runtime` projection and build context isolation). Reports newly mutually reachable pairs (`new_mutual_pairs > max_new_mutual_pairs`) and newly added internal edges inside existing cyclic components, with a deterministic shortest cycle witness.
+
+### `module-coupling-growth`
+
+Tracks distinct outgoing internal module dependencies per module. Triggers when newly added outgoing edges exceed `max_new_edges_per_module` (default 3), even if removed edges keep net fan-out unchanged. Absolute audit mode checks `max_outgoing` (default 12).
+
+### `tangle-growth`
+
+Evaluates owner-grouped declaration SCCs that span at least 2 modules or exceed `most_in_mind` (default 7) declarations. Joins tangled declarations to structural `FunctionRecord.mass` (disclosing any unjoined declarations without fabricating mass) and reports both structural tangle growth and absolute tangled-mass growth (`mass_growth_limit`).
+
+### `module-depth-erosion`
+
+Measures externally consumed operations (`W`) vs hidden operations (`H`) per module, attributing forwarding wrappers to their underlying target. Triggers when a module becomes shallow (`W > most_in_mind`, `W >= H`, and shown owner width exceeds `most_in_mind`), worsens while already shallow, or widens its interface significantly while depth declines.
+
+### `encapsulation-erosion`
+
+Detects newly introduced external field writes (`Write` / `BorrowMutable`) or representation reach (`Reach`, including forwarding getters returning backing state) on behavioral abstractions. Owner classification is baseline-sticky so exposing remaining fields or creating a new tangle cannot erase an existing leak.
+
+### `wide-directory` and `long-file`
+
+Physical layout rules requiring no semantic provider. `wide-directory` counts immediate source files and subdirectories per non-root directory (`max_children`, default 15). `long-file` counts physical lines with CRLF normalization (`max_lines`, default 2000). Differential `check` reports threshold crossings and growth beyond an already breached limit; improvements and unchanged violations are not flagged.
+
 ## Analysis errors
 
 `check` reports a warning and skips a changed supported source file that cannot be analyzed; this is not a rule severity and does not by itself fail the command. Parse failures should be investigated, since skipped files cannot produce trustworthy rule results. Rust-specific rules do not analyze Python or TypeScript files.

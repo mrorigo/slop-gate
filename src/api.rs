@@ -336,6 +336,11 @@ impl Policy {
     pub fn fingerprint(&self) -> &str {
         &self.fingerprint
     }
+
+    /// Returns the validated internal gate configuration.
+    pub(crate) fn config(&self) -> &GateConfig {
+        &self.config
+    }
 }
 
 impl SnapshotIndex {

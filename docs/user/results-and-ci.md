@@ -14,9 +14,9 @@ Findings include a rule ID, severity, message, source location, and rule-specifi
 
 | Code | Meaning |
 | --- | --- |
-| `0` | Analysis completed without error-severity findings. |
+| `0` | Analysis completed without error-severity findings (or warn-only incomplete coverage under `incomplete_warning = "report"`). |
 | `1` | Analysis completed with one or more error-severity findings. |
-| `2` | Configuration, Git, artifact, or analysis failure prevented a trustworthy result. |
+| `2` | Configuration, Git, artifact, missing semantic facts, operational failure, or incomplete required coverage for an error-severity semantic rule prevented a trustworthy result. |
 
 Warnings are reported but do not fail the command. `history` is a report command and returns success when it completes, including when rule thresholds would otherwise be exceeded.
 
@@ -42,9 +42,16 @@ The artifact is bound to its Git commit, tool/analyzer version, and active confi
 
 The artifact can be stored in CI cache or another artifact store. Fetch the base revision and restore its artifact before running `check`. If artifact validation fails, regenerate the artifact with the same tool version and policy used for the check.
 
+When semantic architecture rules are enabled, also build and cache an `ArchitectureIndex` sidecar v1 for the base commit with `slop-gate arch-index`, and pass `--architecture-index` and `--semantic-facts` to `slop-gate check`. Policy is always read from `--base` (or `--policy`), never from an untrusted candidate tree. See [Semantic architecture](semantic-architecture.md).
+
 ## GitHub Actions
 
-This repository includes a reference workflow at `.github/workflows/slop-gate.yml`. It downloads and verifies a Linux release binary and runs the gate. Set `SLOP_GATE_RELEASE` to a release tag to pin the tool version. Review the workflow's triggers and repository-specific setup when copying it into another project.
+This repository includes two workflows:
+
+- `.github/workflows/slop-gate.yml`: lightweight structural-only CI gate downloading a verified release binary.
+- `.github/workflows/semantic-providers.yml`: opt-in `workflow_dispatch` job exercising pinned native `rust-analyzer`, `pyrefly`, and `tsrs` providers.
+
+Set `SLOP_GATE_RELEASE` to a release tag to pin the tool version. Review the workflow's triggers and repository-specific setup when copying it into another project.
 
 To display the workflow status in a README, use:
 
