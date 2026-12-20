@@ -145,7 +145,7 @@ severity = "off"
 max_lines = 2000
 ```
 
-See [Semantic architecture](SEMANTIC-ARCHITECTURE.md) for provider setup and exit behavior.
+See [Semantic architecture](semantic-architecture.md) for provider setup and exit behavior.
 
 ## Suppressions
 

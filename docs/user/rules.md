@@ -63,7 +63,7 @@ The erosion ratio is high-complexity Rust function mass divided by total Rust fu
 
 ## Architectural & physical layout rules (opt-in)
 
-All rules below default to `off`. Semantic rules require canonical facts from a native provider (`rust-analyzer`, `tsrs`, or `pyrefly`); layout rules operate directly on snapshots with no external provider. See [Semantic architecture](SEMANTIC-ARCHITECTURE.md).
+All rules below default to `off`. Semantic rules require canonical facts from a native provider (`rust-analyzer`, `tsrs`, or `pyrefly`); layout rules operate directly on snapshots with no external provider. See [Semantic architecture](semantic-architecture.md).
 
 ### `module-cycle-growth`
 

@@ -56,7 +56,7 @@ When architecture rules or flags are active, `check` loads policy from `--policy
 The artifact must match the resolved base commit, analyzer version, and active
 policy. `check` evaluates changed Rust, Python, and TypeScript files. It also
 checks relevant Cargo manifest changes. See [Rules](rules.md), [Semantic
-architecture](SEMANTIC-ARCHITECTURE.md), and [Results and CI](results-and-ci.md).
+architecture](semantic-architecture.md), and [Results and CI](results-and-ci.md).
 
 ## `semantic`
 
@@ -111,7 +111,7 @@ Options:
 - `--policy PATH`: optional explicit trusted policy file; defaults to `.slop-gate.toml` at `--ref`.
 - `--output PATH`: destination path written atomically.
 
-See [Semantic architecture](SEMANTIC-ARCHITECTURE.md).
+See [Semantic architecture](semantic-architecture.md).
 
 ## `scan`
 

@@ -42,7 +42,7 @@ The artifact is bound to its Git commit, tool/analyzer version, and active confi
 
 The artifact can be stored in CI cache or another artifact store. Fetch the base revision and restore its artifact before running `check`. If artifact validation fails, regenerate the artifact with the same tool version and policy used for the check.
 
-When semantic architecture rules are enabled, also build and cache an `ArchitectureIndex` sidecar v1 for the base commit with `slop-gate arch-index`, and pass `--architecture-index` and `--semantic-facts` to `slop-gate check`. Policy is always read from `--base` (or `--policy`), never from an untrusted candidate tree. See [Semantic architecture](SEMANTIC-ARCHITECTURE.md).
+When semantic architecture rules are enabled, also build and cache an `ArchitectureIndex` sidecar v1 for the base commit with `slop-gate arch-index`, and pass `--architecture-index` and `--semantic-facts` to `slop-gate check`. Policy is always read from `--base` (or `--policy`), never from an untrusted candidate tree. See [Semantic architecture](semantic-architecture.md).
 
 ## GitHub Actions
 
