@@ -1,0 +1,41 @@
+name: Semantic Provider Integration (Opt-In)
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_native_providers:
+        description: "Run live rust-analyzer, pyrefly, and tsrs integration tests"
+        required: false
+        default: "true"
+
+permissions:
+  contents: read
+
+jobs:
+  native-providers:
+    name: Native Providers (rust-analyzer, pyrefly, tsrs)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rust-analyzer
+      - name: Download pinned Pyrefly 1.5.3
+        run: |
+          mkdir -p /tmp/slop-gate-providers/pyrefly
+          curl -fsSL https://github.com/facebook/pyrefly/releases/download/1.5.3/pyrefly-linux-x86_64.tar.gz \
+            -o /tmp/slop-gate-providers/pyrefly/pyrefly.tar.gz
+          tar -xzf /tmp/slop-gate-providers/pyrefly/pyrefly.tar.gz -C /tmp/slop-gate-providers/pyrefly
+      - name: Download pinned tsrs 7.1.0 standalone binary
+        run: |
+          mkdir -p /tmp/slop-gate-providers/tsrs
+          curl -fsSL https://registry.npmjs.org/@tsrs/linux-x64-gnu/-/linux-x64-gnu-7.1.0.tgz \
+            -o /tmp/slop-gate-providers/tsrs/tsrs.tgz
+          tar -xzf /tmp/slop-gate-providers/tsrs/tsrs.tgz -C /tmp/slop-gate-providers/tsrs
+      - name: Run native provider integration tests
+        env:
+          RUST_ANALYZER_BIN: rust-analyzer
+          PYREFLY_BIN: /tmp/slop-gate-providers/pyrefly/pyrefly
+          TSRS_BIN: /tmp/slop-gate-providers/tsrs/package/tsrs
+        run: |
+          cargo test -- --ignored --nocapture native_
