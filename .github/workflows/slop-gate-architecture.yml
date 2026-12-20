@@ -1,0 +1,155 @@
+name: Slop Gate Architecture
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+  security-events: write
+
+jobs:
+  architecture-gate:
+    name: Semantic Architecture Gate (rust-analyzer)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rust-analyzer
+
+      - name: Build slop-gate from checkout
+        run: cargo build --release --locked
+
+      - name: Prepare trusted architectural policy
+        shell: bash
+        run: |
+          mkdir -p .slop-gate
+          cat <<'EOF' > .slop-gate/arch-policy.toml
+          version = 1
+
+          [architecture]
+          projection = "knowledge"
+          incomplete_warning = "report"
+
+          [rules.module_cycle_growth]
+          severity = "warn"
+
+          [rules.module_coupling_growth]
+          severity = "warn"
+
+          [rules.tangle_growth]
+          severity = "warn"
+
+          [rules.module_depth_erosion]
+          severity = "warn"
+
+          [rules.wide_directory]
+          severity = "warn"
+
+          [rules.long_file]
+          severity = "warn"
+          EOF
+
+      - name: Resolve base and head commits
+        id: refs
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            base="${{ github.event.pull_request.base.sha }}"
+          else
+            base="$(git rev-parse HEAD~1 2>/dev/null || git rev-parse HEAD)"
+          fi
+          head="$(git rev-parse HEAD)"
+          ra_ver="$(rust-analyzer --version)"
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "head=$head" >> "$GITHUB_OUTPUT"
+          echo "ra_ver=$ra_ver" >> "$GITHUB_OUTPUT"
+
+      - name: Restore cached baseline architecture sidecar
+        uses: actions/cache/restore@v4
+        id: restore-arch
+        with:
+          path: |
+            .slop-gate/base.json
+            .slop-gate/base.arch.json
+          key: slop-gate-arch-${{ steps.refs.outputs.base }}-${{ hashFiles('.slop-gate/arch-policy.toml') }}
+
+      - name: Build baseline structural and architecture indexes
+        if: steps.restore-arch.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          RA_BIN="$(command -v rust-analyzer)"
+          ./target/release/slop-gate index \
+            --ref "${{ steps.refs.outputs.base }}" \
+            --policy .slop-gate/arch-policy.toml \
+            --output .slop-gate/base.json
+          # Note: rust-analyzer scip runs inside this ephemeral no-secret CI job
+          # (permissions: contents: read).
+          ./target/release/slop-gate semantic export \
+            --ref "${{ steps.refs.outputs.base }}" \
+            --provider rust-analyzer \
+            --executable "$RA_BIN" \
+            --provider-version "${{ steps.refs.outputs.ra_ver }}" \
+            --isolated-sandbox \
+            --project slop-gate \
+            --output .slop-gate/base.facts.json
+          ./target/release/slop-gate arch-index \
+            --ref "${{ steps.refs.outputs.base }}" \
+            --facts .slop-gate/base.facts.json \
+            --policy .slop-gate/arch-policy.toml \
+            --output .slop-gate/base.arch.json
+
+      - name: Save baseline architecture sidecar cache
+        if: github.event_name == 'push' && steps.restore-arch.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            .slop-gate/base.json
+            .slop-gate/base.arch.json
+          key: slop-gate-arch-${{ steps.refs.outputs.base }}-${{ hashFiles('.slop-gate/arch-policy.toml') }}
+
+      - name: Export candidate semantic facts and evaluate architectural gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          RA_BIN="$(command -v rust-analyzer)"
+          ./target/release/slop-gate semantic export \
+            --ref "${{ steps.refs.outputs.head }}" \
+            --provider rust-analyzer \
+            --executable "$RA_BIN" \
+            --provider-version "${{ steps.refs.outputs.ra_ver }}" \
+            --isolated-sandbox \
+            --project slop-gate \
+            --output .slop-gate/head.facts.json
+          ./target/release/slop-gate check \
+            --base "${{ steps.refs.outputs.base }}" \
+            --head "${{ steps.refs.outputs.head }}" \
+            --index .slop-gate/base.json \
+            --architecture-index .slop-gate/base.arch.json \
+            --semantic-facts .slop-gate/head.facts.json \
+            --policy .slop-gate/arch-policy.toml \
+            --format human
+          ./target/release/slop-gate check \
+            --base "${{ steps.refs.outputs.base }}" \
+            --head "${{ steps.refs.outputs.head }}" \
+            --index .slop-gate/base.json \
+            --architecture-index .slop-gate/base.arch.json \
+            --semantic-facts .slop-gate/head.facts.json \
+            --policy .slop-gate/arch-policy.toml \
+            --format sarif > slop-gate-architecture.sarif
+
+      - name: Upload architectural SARIF report
+        if: always() && hashFiles('slop-gate-architecture.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: slop-gate-architecture.sarif
+          category: slop-gate-architecture

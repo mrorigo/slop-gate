@@ -41,7 +41,11 @@ pub fn main() -> ExitCode {
     let args = Args::parse();
     match args.command {
         Command::Init { force } => run_init(force),
-        Command::Index { ref_name, output } => run_index(&ref_name, &output),
+        Command::Index {
+            ref_name,
+            policy,
+            output,
+        } => run_index(&ref_name, policy.as_deref(), &output),
         Command::Check {
             base,
             head,
@@ -123,6 +127,9 @@ enum Command {
         /// Git revision to analyze.
         #[arg(long = "ref")]
         ref_name: String,
+        /// Optional explicit trusted policy file overriding `.slop-gate.toml`.
+        #[arg(long)]
+        policy: Option<PathBuf>,
         /// Destination for the versioned JSON artifact.
         #[arg(long)]
         output: PathBuf,
@@ -360,7 +367,11 @@ enum OutputFormat {
 }
 
 /// Builds and writes a versioned baseline artifact.
-fn run_index(ref_name: &str, output: &PathBuf) -> ExitCode {
+fn run_index(
+    ref_name: &str,
+    explicit_policy: Option<&std::path::Path>,
+    output: &PathBuf,
+) -> ExitCode {
     let result: Result<()> = (|| {
         let current_dir = std::env::current_dir().map_err(|source| Error::Io {
             operation: "determine current directory",
@@ -368,7 +379,16 @@ fn run_index(ref_name: &str, output: &PathBuf) -> ExitCode {
             source,
         })?;
         let repository = GitRepository::open(&current_dir)?;
-        let config = GateConfig::load(repository.root())?;
+        let config = if let Some(path) = explicit_policy {
+            let bytes = std::fs::read(path).map_err(|source| Error::Io {
+                operation: "read trusted policy",
+                path: path.to_path_buf(),
+                source,
+            })?;
+            parse_policy(&bytes)?.config().clone()
+        } else {
+            GateConfig::load(repository.root())?
+        };
         let mut artifact = build_artifact(&repository, ref_name)?;
         bind_policy(&mut artifact, &config)?;
         let json = artifact.to_json()?;
