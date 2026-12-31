@@ -17,6 +17,8 @@ const CONFIG_VERSION: u32 = 1;
 pub(crate) struct GateConfig {
     #[serde(default = "default_version")]
     version: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) exclude: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) architecture: Option<ArchitectureConfig>,
     #[serde(default)]
@@ -424,6 +426,7 @@ impl Default for GateConfig {
     fn default() -> Self {
         Self {
             version: CONFIG_VERSION,
+            exclude: Vec::new(),
             architecture: None,
             rules: Rules::default(),
             suppressions: Vec::new(),
@@ -513,6 +516,15 @@ impl GateConfig {
         Ok(config)
     }
 
+    /// Returns whether `path` is excluded by the repository policy's `exclude` list.
+    pub(crate) fn is_excluded(&self, path: &str) -> bool {
+        self.exclude.iter().any(|entry| {
+            let prefix = entry.trim_end_matches('/');
+            path == prefix
+                || (path.starts_with(prefix) && path.as_bytes().get(prefix.len()) == Some(&b'/'))
+        })
+    }
+
     /// Returns whether a finding is suppressed by an exact configured exception.
     pub(crate) fn is_suppressed(&self, rule: &str, path: &str, line: usize) -> bool {
         self.suppressions.iter().any(|suppression| {
@@ -561,6 +573,7 @@ impl GateConfig {
         validate_near_clone(&self.rules.near_clone)?;
         validate_structural_erosion(&self.rules.structural_erosion)?;
         validate_architecture_config(self)?;
+        validate_excludes(&self.exclude)?;
         validate_suppressions(&self.suppressions)
     }
 }
@@ -681,6 +694,20 @@ fn validate_architecture_config(config: &GateConfig) -> Result<()> {
     }
     if config.rules.long_file.max_lines == 0 {
         return Err(Error::invalid("long-file.max_lines", "must be at least 1"));
+    }
+    Ok(())
+}
+
+/// Validates configured repository-relative exclude paths.
+fn validate_excludes(excludes: &[String]) -> Result<()> {
+    for entry in excludes {
+        let trimmed = entry.trim_end_matches('/');
+        if trimmed.is_empty() || entry.contains('\\') || !is_relative_path(trimmed) {
+            return Err(Error::invalid(
+                "exclude path",
+                format!("must be a non-empty repository-relative path: {entry:?}"),
+            ));
+        }
     }
     Ok(())
 }
@@ -833,5 +860,31 @@ mod tests {
     fn rejects_unknown_configuration_keys() {
         let config = toml::from_str::<GateConfig>("unknown = true");
         assert!(config.is_err());
+    }
+
+    #[test]
+    fn exclude_validates_paths_matches_boundaries_and_preserves_empty_fingerprint() {
+        let config = GateConfig::from_toml(
+            r#"
+version = 1
+exclude = ["tests/fixtures/bad/", "src/broken.rs"]
+"#,
+        )
+        .unwrap();
+        assert!(config.is_excluded("tests/fixtures/bad/a.rs"));
+        assert!(config.is_excluded("tests/fixtures/bad"));
+        assert!(config.is_excluded("src/broken.rs"));
+        assert!(!config.is_excluded("tests/fixtures/bad_other/a.rs"));
+        assert!(!config.is_excluded("src/lib.rs"));
+
+        assert!(GateConfig::from_toml("exclude = [\"../escape.rs\"]").is_err());
+        assert!(GateConfig::from_toml("exclude = [\"/abs/path.rs\"]").is_err());
+        assert!(GateConfig::from_toml("exclude = [\"\"]").is_err());
+
+        let empty = GateConfig::from_toml("version = 1\n").unwrap();
+        assert_eq!(
+            empty.fingerprint().unwrap(),
+            GateConfig::default().fingerprint().unwrap()
+        );
     }
 }

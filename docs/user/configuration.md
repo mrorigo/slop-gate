@@ -8,6 +8,9 @@ Unknown keys are errors. The current configuration schema is version 1.
 
 ```toml
 version = 1
+# Optional repository-relative files or directories to skip before parsing
+# (useful for intentional syntax-error test fixtures).
+# exclude = ["tests/fixtures/invalid"]
 
 [rules.function_mass]
 severity = "warn"          # off | warn | error

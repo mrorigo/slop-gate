@@ -341,7 +341,10 @@ agent or reinterpret status `2` as a code-quality result.
   `examples/architecture_gate.rs`.)
 - Use `scan --working-tree` for local edits. It includes untracked non-ignored
   supported source files (Rust, Python, TypeScript/TSX) and respects
-  `.gitignore` unless `--no-ignore` is supplied.
+  `.gitignore` unless `--no-ignore` is supplied. `--path` filters are applied
+  before parsing, and unparseable files are skipped with `warning[analysis-error]`
+  unless `--strict` is passed. Use `exclude = [...]` in `.slop-gate.toml` for
+  deliberate syntax-error test fixtures.
 - Use the artifact and architecture sidecar matching `BASE`; a stale,
   policy-mismatched, or tool-version-mismatched artifact must be rebuilt rather
   than bypassed.

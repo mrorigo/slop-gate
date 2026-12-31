@@ -127,14 +127,15 @@ Options:
 
 - `--ref REV`: scan a Git revision; defaults to `HEAD` and conflicts with `--working-tree`.
 - `--working-tree`: include local edits and untracked, non-ignored supported source files.
-- `--path PATH`: restrict by file or directory; repeat to select multiple paths.
+- `--path PATH`: restrict by file or directory before parsing; repeat to select multiple paths.
 - `--no-ignore`: include Git-ignored files.
+- `--strict`: abort with exit code 2 on any source parse error instead of skipping with `warning[analysis-error]`.
 - `--threshold 0.0..=1.0`: override the near-clone similarity threshold for this scan.
 - `--min-sloc N`: override the minimum function size for this scan.
-- `--top N`: limit output to the top N clone pairs.
+- `--top N`: limit output to the top N clone pairs (`analysis-error` warnings are never hidden by `--top`).
 - `--format`: `human` (default), `json`, or `sarif`.
 
-The scan uses the near-clone rule's other settings from `.slop-gate.toml`. Warning findings do not fail the command; findings configured as errors do. See [Rules](rules.md).
+By default, `scan` skips files with syntax errors and emits a `warning[analysis-error]` finding for each skipped file so audits can complete without silently dropping files. Pass `--strict` to fail with exit code 2 instead, or configure `exclude` in `.slop-gate.toml` for intentional syntax-error fixtures. The scan uses the near-clone rule's other settings from `.slop-gate.toml`. Warning findings do not fail the command; findings configured as errors do. See [Rules](rules.md).
 
 ## `history`
 

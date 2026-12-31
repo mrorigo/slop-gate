@@ -20,8 +20,9 @@ use crate::architecture::{
 use crate::config::GateConfig;
 use crate::error::{Error, Result};
 use crate::gate::{
-    Finding, Location, Severity, bind_policy, build_artifact, build_working_tree_artifact,
-    check_mass, limit_scan_report, render_human, scan_clones, summarize_revision_with_cutoffs,
+    Finding, Location, ScanArtifactOptions, Severity, bind_policy, build_artifact_with_config,
+    build_scan_artifact, check_mass, limit_scan_report, render_human, scan_clones,
+    summarize_revision_with_cutoffs,
 };
 use crate::git::GitRepository;
 use crate::sarif;
@@ -75,6 +76,7 @@ pub fn main() -> ExitCode {
             working_tree,
             path,
             no_ignore,
+            strict,
             threshold,
             min_sloc,
             top,
@@ -84,6 +86,7 @@ pub fn main() -> ExitCode {
             working_tree,
             paths: &path,
             no_ignore,
+            strict,
             threshold,
             min_sloc,
             top,
@@ -193,6 +196,9 @@ enum Command {
         /// Include files ignored by Git.
         #[arg(long)]
         no_ignore: bool,
+        /// Abort with exit code 2 on any source parse error instead of skipping with a warning.
+        #[arg(long)]
+        strict: bool,
         /// Override the near-clone similarity threshold for this scan.
         #[arg(long, value_name = "0.0..=1.0")]
         threshold: Option<f64>,
@@ -389,7 +395,7 @@ fn run_index(
         } else {
             GateConfig::load(repository.root())?
         };
-        let mut artifact = build_artifact(&repository, ref_name)?;
+        let mut artifact = build_artifact_with_config(&repository, ref_name, &config)?;
         bind_policy(&mut artifact, &config)?;
         let json = artifact.to_json()?;
         if let Some(parent) = output.parent()
@@ -908,6 +914,7 @@ struct ScanOptions<'a> {
     working_tree: bool,
     paths: &'a [PathBuf],
     no_ignore: bool,
+    strict: bool,
     threshold: Option<f64>,
     min_sloc: Option<usize>,
     top: Option<usize>,
@@ -986,7 +993,7 @@ fn collect_history_entries(
         .into_iter()
         .map(|revision| {
             let (commit, mut summaries) =
-                summarize_revision_with_cutoffs(&repository, &revision, &cutoffs)?;
+                summarize_revision_with_cutoffs(&repository, &revision, &cutoffs, &config)?;
             let erosion_by_cutoff = cutoffs
                 .iter()
                 .zip(summaries.iter().map(|summary| summary.erosion_ratio))
@@ -1065,12 +1072,23 @@ fn run_scan_result(options: &ScanOptions<'_>) -> Result<crate::gate::CheckReport
     })?;
     let repository = GitRepository::open(&current_dir)?;
     let config = scan_config(options, repository.root())?;
-    let mut artifact = scan_artifact(options, &repository)?;
-    filter_artifact_paths(&mut artifact, repository.root(), options.paths)?;
+    let path_filters = resolve_scan_path_filters(repository.root(), options.paths)?;
+    let (artifact, mut skipped_findings) = build_scan_artifact(
+        &repository,
+        &ScanArtifactOptions {
+            ref_name: options.ref_name,
+            working_tree: options.working_tree,
+            include_ignored: options.no_ignore,
+            path_filters: &path_filters,
+            strict: options.strict,
+        },
+        &config,
+    )?;
     let mut report = scan_clones(&artifact, &config);
     if let Some(top) = options.top {
         limit_scan_report(&mut report, top)?;
     }
+    report.findings.append(&mut skipped_findings);
     Ok(report)
 }
 
@@ -1086,20 +1104,8 @@ fn scan_config(options: &ScanOptions<'_>, root: &std::path::Path) -> Result<Gate
     Ok(config)
 }
 
-fn scan_artifact(options: &ScanOptions<'_>, repository: &GitRepository) -> Result<IndexArtifact> {
-    if options.working_tree {
-        build_working_tree_artifact(repository, options.no_ignore)
-    } else {
-        build_artifact(repository, options.ref_name.unwrap_or("HEAD"))
-    }
-}
-
-fn filter_artifact_paths(
-    artifact: &mut IndexArtifact,
-    root: &std::path::Path,
-    paths: &[PathBuf],
-) -> Result<()> {
-    let filters = paths
+fn resolve_scan_path_filters(root: &std::path::Path, paths: &[PathBuf]) -> Result<Vec<String>> {
+    paths
         .iter()
         .map(|path| {
             let absolute = if path.is_absolute() {
@@ -1121,18 +1127,7 @@ fn filter_artifact_paths(
             }
             Ok(relative.to_string_lossy().replace('\\', "/"))
         })
-        .collect::<Result<Vec<_>>>()?;
-    if filters.is_empty() || filters.iter().any(String::is_empty) {
-        return Ok(());
-    }
-    artifact.files.retain(|file| {
-        filters.iter().any(|filter| {
-            file.path == *filter
-                || file.path.starts_with(filter)
-                    && file.path.as_bytes().get(filter.len()) == Some(&b'/')
-        })
-    });
-    Ok(())
+        .collect::<Result<Vec<_>>>()
 }
 
 /// Writes one report encoding to stdout.

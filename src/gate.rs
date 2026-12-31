@@ -63,11 +63,22 @@ impl CheckReport {
 }
 
 /// Builds a complete multi-language baseline artifact from one resolved revision.
+#[cfg(test)]
 pub(crate) fn build_artifact(repository: &GitRepository, revision: &str) -> Result<IndexArtifact> {
+    build_artifact_with_config(repository, revision, &GateConfig::default())
+}
+
+/// Builds a multi-language baseline artifact from one resolved revision, skipping policy-excluded paths.
+pub(crate) fn build_artifact_with_config(
+    repository: &GitRepository,
+    revision: &str,
+    config: &GateConfig,
+) -> Result<IndexArtifact> {
     let commit = repository.resolve_revision(revision)?;
     let files = repository
         .source_files(&commit)?
         .into_iter()
+        .filter(|path| !config.is_excluded(path))
         .map(|path| {
             repository.read_blob(&commit, &path).and_then(|source| {
                 analyze_source_file(&path, &source)
@@ -78,22 +89,85 @@ pub(crate) fn build_artifact(repository: &GitRepository, revision: &str) -> Resu
     IndexArtifact::new(commit, files)
 }
 
-/// Builds an in-memory artifact from the current working tree.
-pub(crate) fn build_working_tree_artifact(
+/// Options controlling how [`build_scan_artifact`] collects and parses files.
+pub(crate) struct ScanArtifactOptions<'a> {
+    pub(crate) ref_name: Option<&'a str>,
+    pub(crate) working_tree: bool,
+    pub(crate) include_ignored: bool,
+    pub(crate) path_filters: &'a [String],
+    pub(crate) strict: bool,
+}
+
+/// Builds an in-memory scan artifact after applying policy `exclude` and `--path` filters before parsing.
+///
+/// Unless `options.strict` is set, files that fail parsing are skipped and returned as
+/// `warning[analysis-error]` findings rather than aborting the scan.
+pub(crate) fn build_scan_artifact(
     repository: &GitRepository,
-    include_ignored: bool,
-) -> Result<IndexArtifact> {
-    let commit = repository.resolve_revision("HEAD")?;
-    let files = repository
-        .working_tree_source_files(include_ignored)?
-        .into_iter()
-        .map(|path| {
-            repository
-                .read_working_tree(&path)
-                .and_then(|source| analyze_source_file(&path, &source))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    IndexArtifact::new(commit, files)
+    options: &ScanArtifactOptions<'_>,
+    config: &GateConfig,
+) -> Result<(IndexArtifact, Vec<Finding>)> {
+    let (commit, candidates) = if options.working_tree {
+        (
+            repository.resolve_revision("HEAD")?,
+            repository.working_tree_source_files(options.include_ignored)?,
+        )
+    } else {
+        let commit = repository.resolve_revision(options.ref_name.unwrap_or("HEAD"))?;
+        let files = repository.source_files(&commit)?;
+        (commit, files)
+    };
+
+    let mut files = Vec::new();
+    let mut skipped_findings = Vec::new();
+
+    for path in candidates {
+        if config.is_excluded(&path) || !matches_path_filters(&path, options.path_filters) {
+            continue;
+        }
+        let source = if options.working_tree {
+            repository.read_working_tree(&path)?
+        } else {
+            repository.read_blob(&commit, &path)?
+        };
+        match analyze_source_file(&path, &source) {
+            Ok(analyzed) => files.push(analyzed),
+            Err(error) if options.strict => {
+                return Err(Error::invalid("source file", format!("{path}: {error}")));
+            }
+            Err(error) => {
+                skipped_findings.push(analysis_error_finding(path, &error));
+            }
+        }
+    }
+
+    Ok((IndexArtifact::new(commit, files)?, skipped_findings))
+}
+
+fn matches_path_filters(path: &str, filters: &[String]) -> bool {
+    if filters.is_empty() || filters.iter().any(String::is_empty) {
+        return true;
+    }
+    filters.iter().any(|filter| {
+        path == filter
+            || (path.starts_with(filter) && path.as_bytes().get(filter.len()) == Some(&b'/'))
+    })
+}
+
+fn analysis_error_finding(path: String, error: &Error) -> Finding {
+    Finding {
+        rule_id: "analysis-error".to_string(),
+        severity: Severity::Warning,
+        message: format!("skipped {path}: {error}"),
+        location: Location { path, line: 1 },
+        base_location: None,
+        base_mass: None,
+        head_mass: None,
+        delta: None,
+        threshold: None,
+        similarity: None,
+        properties: BTreeMap::new(),
+    }
 }
 
 /// Computes Rust repository summaries for several cutoffs with one source analysis.
@@ -101,6 +175,7 @@ pub(crate) fn summarize_revision_with_cutoffs(
     repository: &GitRepository,
     revision: &str,
     complexity_cutoffs: &[u32],
+    config: &GateConfig,
 ) -> Result<(String, Vec<RepositorySummary>)> {
     if complexity_cutoffs.is_empty() {
         return Err(Error::invalid("complexity cutoffs", "must not be empty"));
@@ -109,6 +184,7 @@ pub(crate) fn summarize_revision_with_cutoffs(
     let files = repository
         .rust_source_files(&commit)?
         .into_iter()
+        .filter(|path| !config.is_excluded(path))
         .map(|path| {
             repository.read_blob(&commit, &path).and_then(|source| {
                 analyze_rust_file(&path, &source)
@@ -157,6 +233,7 @@ pub(crate) fn check_mass(
     artifact.validate_with_fingerprint(&expected_fingerprint)?;
     let head_commit = repository.resolve_revision(head)?;
     let mut changed = repository.changed_source_files(&base_commit, &head_commit)?;
+    changed.paths.retain(|path| !config.is_excluded(path));
     // Analyze changed files before building clone candidates so candidates
     // represent declarations that still exist in HEAD. Baseline records are
     // retained separately for mass-delta comparisons below.
@@ -171,22 +248,9 @@ pub(crate) fn check_mass(
                 head_files.insert(path.clone(), file);
             }
             Err(error) => {
-                report.findings.push(Finding {
-                    rule_id: "analysis-error".to_string(),
-                    severity: Severity::Warning,
-                    message: format!("skipped {path}: {error}"),
-                    location: Location {
-                        path: path.clone(),
-                        line: 1,
-                    },
-                    base_location: None,
-                    base_mass: None,
-                    head_mass: None,
-                    delta: None,
-                    threshold: None,
-                    similarity: None,
-                    properties: BTreeMap::new(),
-                });
+                report
+                    .findings
+                    .push(analysis_error_finding(path.clone(), &error));
             }
         }
     }
@@ -3370,6 +3434,104 @@ mod tests {
         }
         assert_eq!(positive_matches, 30);
         assert_eq!(negative_matches, 0);
+    }
+
+    #[test]
+    fn scan_skips_syntax_errors_with_warning_by_default_and_honors_strict_path_and_exclude() {
+        let dir =
+            std::env::temp_dir().join(format!("slop-gate-scan-parse-err-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("tests/fixtures/bad")).unwrap();
+        git(&dir, ["init", "-q"]);
+        git(&dir, ["config", "user.email", "test@example.com"]);
+        git(&dir, ["config", "user.name", "Test"]);
+        std::fs::write(dir.join("src/lib.rs"), "pub fn ok() -> usize { 1 }\n").unwrap();
+        std::fs::write(
+            dir.join("tests/fixtures/bad/broken.rs"),
+            "pub fn broken( {\n",
+        )
+        .unwrap();
+        git(&dir, ["add", "."]);
+        git(&dir, ["commit", "-q", "-m", "init"]);
+
+        let repository = GitRepository::open(&dir).unwrap();
+        let default_cfg = GateConfig::default();
+
+        // Default scan skips syntax error with warning[analysis-error].
+        let (artifact, skipped) = super::build_scan_artifact(
+            &repository,
+            &super::ScanArtifactOptions {
+                ref_name: Some("HEAD"),
+                working_tree: false,
+                include_ignored: false,
+                path_filters: &[],
+                strict: false,
+            },
+            &default_cfg,
+        )
+        .unwrap();
+        assert_eq!(artifact.files.len(), 1);
+        assert_eq!(artifact.files[0].path, "src/lib.rs");
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].rule_id, "analysis-error");
+        assert_eq!(skipped[0].location.path, "tests/fixtures/bad/broken.rs");
+
+        // --strict fails on syntax errors.
+        assert!(
+            super::build_scan_artifact(
+                &repository,
+                &super::ScanArtifactOptions {
+                    ref_name: Some("HEAD"),
+                    working_tree: false,
+                    include_ignored: false,
+                    path_filters: &[],
+                    strict: true,
+                },
+                &default_cfg,
+            )
+            .is_err()
+        );
+
+        // --path pre-filters before parsing, so --path src succeeds even under --strict.
+        let (filtered_artifact, filtered_skipped) = super::build_scan_artifact(
+            &repository,
+            &super::ScanArtifactOptions {
+                ref_name: Some("HEAD"),
+                working_tree: false,
+                include_ignored: false,
+                path_filters: &[String::from("src")],
+                strict: true,
+            },
+            &default_cfg,
+        )
+        .unwrap();
+        assert_eq!(filtered_artifact.files.len(), 1);
+        assert!(filtered_skipped.is_empty());
+
+        // Policy `exclude` skips the deliberate broken fixture in both scan --strict and index.
+        let exclude_cfg =
+            GateConfig::from_toml("version = 1\nexclude = [\"tests/fixtures/bad\"]\n").unwrap();
+        let (excl_scan, excl_skipped) = super::build_scan_artifact(
+            &repository,
+            &super::ScanArtifactOptions {
+                ref_name: Some("HEAD"),
+                working_tree: false,
+                include_ignored: false,
+                path_filters: &[],
+                strict: true,
+            },
+            &exclude_cfg,
+        )
+        .unwrap();
+        assert_eq!(excl_scan.files.len(), 1);
+        assert!(excl_skipped.is_empty());
+
+        let excl_index =
+            super::build_artifact_with_config(&repository, "HEAD", &exclude_cfg).unwrap();
+        assert_eq!(excl_index.files.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn clone_function(name: &str, parameter: &str) -> String {
