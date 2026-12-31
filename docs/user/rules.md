@@ -91,4 +91,4 @@ Physical layout rules requiring no semantic provider. `wide-directory` counts im
 
 ## Analysis errors
 
-`check` reports a warning and skips a changed supported source file that cannot be analyzed; this is not a rule severity and does not by itself fail the command. Parse failures should be investigated, since skipped files cannot produce trustworthy rule results. Rust-specific rules do not analyze Python or TypeScript files.
+`check` and `scan` report a `warning[analysis-error]` finding and skip a supported source file that cannot be parsed; this is not a rule severity and does not by itself fail the command (pass `scan --strict` to exit `2` on any parse error instead). Parse failures should be investigated, since skipped files cannot produce trustworthy rule results. For intentional syntax-error test fixtures, add their directory or path to `exclude` in `.slop-gate.toml`. Rust-specific rules do not analyze Python or TypeScript files.
